@@ -30,9 +30,10 @@ key.open_in_place(nonce, header, &mut packet, &tag)?;    // Err(OpenError) if an
   must not be moved while the key lives, and that the key is dropped at all.
 - `open` never leaves unauthenticated plaintext behind. If the tag is wrong, an
   in-place open leaves the ciphertext as it was, and an open into a buffer zeroes
-  it. The fast kernels decrypt while they hash, so a buffer holds plaintext for
-  the duration of a call that then fails; the portable kernel checks the tag
-  first and writes no plaintext at all for a forgery.
+  it. The kernels with AES instructions decrypt while they hash, so a buffer
+  holds plaintext for the duration of a call that then fails; those without
+  (`portable` and the four `bitsliced-*`) check the tag first and write no
+  plaintext at all for a forgery.
 - The crate reads no environment variable. A program that wants a switch passes a
   name to `Kernel::from_name` and checks it with `Kernel::self_test`.
 
@@ -54,7 +55,16 @@ one that has just computed something wrong.
 | `aesni` | x86-64 or x86 with AES-NI, PCLMULQDQ, SSE4.1 | yes |
 | `neon-aes` | AArch64 with AES and PMULL | yes |
 | `neon-aes-eor3` | the same and SHA3 | no: not shown to be faster |
+| `bitsliced-avx2-pclmulqdq` | x86-64 with AVX2 and PCLMULQDQ | yes, after all of the above |
+| `bitsliced-avx2` | x86-64 with AVX2 | yes |
+| `bitsliced-ssse3-pclmulqdq` | x86-64 with SSSE3 and PCLMULQDQ | yes |
+| `bitsliced-ssse3` | x86-64 with SSSE3 | yes |
 | `portable` | nothing | yes, last |
+
+The kernels from `bitsliced-avx2-pclmulqdq` on use no AES instruction: they are
+for processors without one, and for virtual machines that hide it. Where the
+processor has AES-NI they are used only if asked for by name, or if every kernel
+with AES fails its self-test.
 
 The fast kernels are those of wavey-rt `wip/cipher-stack` at e054991 (25
 December, 08:50 UTC), the newer of the two versions, with these changes:
@@ -79,9 +89,10 @@ traits, the `no_std` mode, `Clone`, and the overwriting of the stack after every
 call (26 to 42 instructions), which e054991 replaced by keeping secrets off the
 stack.
 
-### The portable kernel
+### The kernels without AES instructions
 
-Written for this crate, from the standards and these papers:
+`portable` and the four `bitsliced-*` kernels, written for this crate, from the
+standards and these papers:
 
 - AES in bitsliced form, eight blocks at a time, after Käsper and Schwabe,
   "Faster and Timing-Attack Resistant AES-GCM" (CHES 2009), with the
@@ -89,10 +100,14 @@ Written for this crate, from the standards and these papers:
   2021/1), so that ShiftRows costs nothing; the S-box is the circuit of 115 gates
   of Boyar and Peralta, "A new combinational logic minimization technique with
   applications to cryptology" (SEA 2010, IACR ePrint 2009/191), checked here
-  against the S-box computed from its definition for all 256 bytes. The planes
-  are SSE2 registers on x86-64 and x86, NEON registers on AArch64, 128-bit
-  integers on other processors with 64 bits and four 32-bit integers on those
-  with 32.
+  against the S-box computed from its definition for all 256 bytes. In
+  `portable` the planes are SSE2 registers on x86-64 and x86, NEON registers on
+  AArch64, 128-bit integers on other processors with 64 bits and four 32-bit
+  integers on those with 32. The `bitsliced-ssse3` kernels move the bytes of a
+  plane with one `PSHUFB` where SSE2 takes three or four instructions; the
+  `bitsliced-avx2` kernels hold 16 blocks in 256-bit planes, blocks 0 to 7 in the
+  lower half and 8 to 15 in the upper one, and use eight blocks only for the end
+  of a message (and for all of it up to 112 bytes).
 - GHASH with Karatsuba and one reduction for every eight blocks, and products in
   one of three ways. With integer multiplications, the "multiplication with
   holes" of Thomas Pornin ("Constant-Time Mul", BearSSL documentation): 32 by 32
@@ -101,6 +116,12 @@ Written for this crate, from the standards and these papers:
   other processors with 64 bits. Or on AArch64 with NEON's carry-less products of
   bytes, after Câmara, Gouvêa, López and Dahab, "Fast Software Polynomial
   Multiplication on ARM Processors Using the NEON Engine" (MoCrySEN 2013).
+  `bitsliced-avx2` takes the integer products four at a time in AVX2 registers;
+  the two `-pclmulqdq` kernels use the processor's carry-less product, which
+  some processors and virtual machines have without AES-NI.
+- All five share the key (its round keys in bitsliced form, about 2 KiB), the
+  code that makes counter blocks, hashes and checks the tag, and the order:
+  the tag first, then the plaintext.
 
 No table is indexed and no branch is taken on a secret; this relies on
 multiplication taking the same time for all operands, which holds on the

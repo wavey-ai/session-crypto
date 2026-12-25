@@ -44,7 +44,7 @@ pub(crate) static KERNEL: Imp = Imp {
     automatic: || true,
     supported: || true,
     ops: Ops {
-        setup,
+        setup: setup::<Portable>,
         used: size_of::<KeyData>(),
         seal: seal_portable,
         open: open_portable,
@@ -85,6 +85,15 @@ pub(crate) trait Engine {
     ///
     /// As [`Engine::wide`]; `1 <= count <= 8`.
     unsafe fn group(powers: &Powers, y: u128, blocks: &[[u8; 16]; 8], count: usize) -> u128;
+    /// Fills the table of powers from `h = phi(AES_K(0))`, as `Powers::fill`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Engine::wide`].
+    #[inline(always)]
+    unsafe fn powers(powers: &mut Powers, h: u128) {
+        powers.fill(h);
+    }
 }
 
 /// The engine of `portable`, which every processor has.
@@ -114,16 +123,17 @@ impl Engine for Portable {
     }
 }
 
-/// Sets up a key for all kernels of this module, and leaves nothing of it on
-/// the stack.
+/// Sets up a key for the kernels of this module, the same for all, with the
+/// AES and the products of `E`; leaves nothing of it on the stack.
 ///
 /// # Safety
 ///
-/// `store` is valid for writes of a whole `Store`.
-unsafe fn setup(store: *mut Store, key: &[u8; 32]) {
+/// `store` is valid for writes of a whole `Store`; this processor has the
+/// instructions of `E`.
+unsafe fn setup<E: Engine>(store: *mut Store, key: &[u8; 32]) {
     secret_bytes::with_clean_stack::<SETUP_STACK, _>(|| {
         // SAFETY: the caller's contract.
-        unsafe { setup_here(store, key) }
+        unsafe { setup_here::<E>(store, key) }
     });
 }
 
@@ -131,7 +141,7 @@ unsafe fn setup(store: *mut Store, key: &[u8; 32]) {
 ///
 /// As `setup`.
 #[inline(never)]
-unsafe fn setup_here(store: *mut Store, key: &[u8; 32]) {
+unsafe fn setup_here<E: Engine>(store: *mut Store, key: &[u8; 32]) {
     // SAFETY: the caller's contract; all zeroes is a valid `KeyData`, and it
     // is overwritten whole below.
     let k = unsafe { &mut (*store).soft };
@@ -140,9 +150,11 @@ unsafe fn setup_here(store: *mut Store, key: &[u8; 32]) {
     aes::expand(&round_keys, &mut k.round_keys);
     secret_bytes::wipe(&mut round_keys);
     let mut h = [[0u8; 16]; 8];
-    // SAFETY: `Native` is of the whole build.
-    unsafe { Portable::narrow(&k.round_keys, &mut h) };
-    k.powers.fill(u128::from_be_bytes(h[0]));
+    // SAFETY: the caller's processor.
+    unsafe {
+        E::narrow(&k.round_keys, &mut h);
+        E::powers(&mut k.powers, u128::from_be_bytes(h[0]));
+    }
     secret_bytes::wipe(&mut h);
 }
 

@@ -296,45 +296,56 @@ pub(crate) unsafe fn encrypt<P: Plane>(keys: &RoundKeys<P::Key>, blocks: &mut [[
     P::unpack(&s, blocks);
 }
 
-/// SubWord (FIPS 197 §5.2) with the circuit, on four bytes at once: bit `i` of
-/// every byte in `planes[i]`, at bits 0, 8, 16 and 24 of a word. The circuit
-/// has no negation, so the other bits stay zero.
-fn sub_word(w: [u8; 4]) -> [u8; 4] {
-    let x = u32::from_le_bytes(w);
+/// SubWord (FIPS 197 §5.2) with the circuit, on the four bytes of a
+/// little-endian word at once: bit `i` of every byte in `planes[i]`, at bits 0,
+/// 8, 16 and 24 of a word. The circuit has no negation, so the other bits stay
+/// zero.
+fn sub_word(x: u32) -> u32 {
     let mut planes: [u32; 8] = core::array::from_fn(|i| (x >> i) & 0x0101_0101);
     sub_bytes(&mut planes);
     let mut out = 0x6363_6363u32;
     for (i, plane) in planes.iter().enumerate() {
         out ^= plane << i;
     }
-    out.to_le_bytes()
+    out
 }
 
-/// The fifteen round keys of AES-256 (FIPS 197 §5.2), as 16 bytes each in the
-/// order of the standard.
+/// The fifteen round keys of AES-256 (FIPS 197 §5.2), in its byte order.
+///
+/// On little-endian words: the first byte of a word is its low byte, so RotWord
+/// is a right rotation and Rcon lands in the low byte. `w` holds the last eight
+/// words, which is as far back as `w[i] = w[i - 8] ^ f(w[i - 1])` looks. Which
+/// word gets which treatment depends on the index only.
 pub(crate) fn schedule(key: &[u8; 32], out: &mut [[u8; 16]; 15]) {
-    let mut w = [[0u8; 4]; 60];
+    let mut w = [0u32; 8];
     for (w, k) in w.iter_mut().zip(key.as_chunks::<4>().0) {
-        *w = *k;
+        *w = u32::from_le_bytes(*k);
     }
-    let mut rcon = 1u8;
-    for i in 8..60 {
-        let mut t = w[i - 1];
-        if i % 8 == 0 {
-            t = sub_word([t[1], t[2], t[3], t[0]]);
-            t[0] ^= rcon;
-            rcon <<= 1; // Seven times, from 1: no reduction needed.
-        } else if i % 8 == 4 {
-            t = sub_word(t);
+    let store = |rk: &mut [u8; 16], words: &[u32]| {
+        for (dst, word) in rk.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *dst = word.to_le_bytes();
         }
-        for b in 0..4 {
-            w[i][b] = w[i - 8][b] ^ t[b];
+    };
+    store(&mut out[0], &w[..4]);
+    store(&mut out[1], &w[4..]);
+    let mut rcon = 1u32;
+    for (r, rk) in out.iter_mut().enumerate().skip(2) {
+        // Round keys come from the two halves in turn; the word before the first
+        // of a half is the last of the other.
+        let (new, before) = if r % 2 == 0 { (0, 7) } else { (4, 3) };
+        let mut t = if new == 0 {
+            // Seven times, from 1: no reduction needed.
+            let t = sub_word(w[before].rotate_right(8)) ^ rcon;
+            rcon <<= 1;
+            t
+        } else {
+            sub_word(w[before])
+        };
+        for word in &mut w[new..new + 4] {
+            t ^= *word;
+            *word = t;
         }
-    }
-    for (i, rk) in out.iter_mut().enumerate() {
-        for c in 0..4 {
-            rk[4 * c..4 * c + 4].copy_from_slice(&w[4 * i + c]);
-        }
+        store(rk, &w[new..new + 4]);
     }
     secret_bytes::wipe(&mut w);
 }
@@ -343,16 +354,16 @@ pub(crate) fn schedule(key: &[u8; 32], out: &mut [[u8; 16]; 15]) {
 /// round but the first.
 pub(crate) fn expand<P: Stored>(round_keys: &[[u8; 16]; 15], out: &mut RoundKeys<P>) {
     for (i, (rk, out)) in round_keys.iter().zip(out.iter_mut()).enumerate() {
-        let j = i % 4;
+        // Row `r` of the state, bytes `r + 4c`, turned by `j * r` columns:
+        // `rep[r][c] = rk[r][c - j * r]`, with column `c` in byte `c` of a word.
+        let j = (i % 4) as u32;
+        let constant = if i > 0 { 0x63 } else { 0 };
         let mut rep = [0u8; 16];
         for r in 0..4 {
+            let row = u32::from_le_bytes([rk[r], rk[r + 4], rk[r + 8], rk[r + 12]]);
+            let row = row.rotate_left(8 * ((j * r as u32) % 4)).to_le_bytes();
             for c in 0..4 {
-                rep[r + 4 * c] = rk[r + 4 * ((c + 4 * 4 - j * r) % 4)];
-            }
-        }
-        if i > 0 {
-            for b in &mut rep {
-                *b ^= 0x63;
+                rep[r + 4 * c] = row[c] ^ constant;
             }
         }
         *out = P::broadcast(&rep);

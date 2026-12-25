@@ -10,7 +10,7 @@
 //! SSE2, is `super::seal` and `super::open`.
 
 use super::aes::{self, avx2::W, ssse3, Native, RoundKeys};
-use super::ghash::{self, reduce_halves, reduce_sums, Lanes, Powers, Sums};
+use super::ghash::{self, first_entry, reduce_halves, reduce_sums, Lanes, Powers, Sums};
 use super::Engine;
 use core::arch::x86_64::*;
 use core::ops::{BitAnd, BitOr, BitXor};
@@ -83,6 +83,23 @@ impl Lanes for Quad {
     }
 }
 
+/// 32 bytes aligned to 32. One on the stack of a function makes the compiler
+/// align that function's frame to 32 bytes, and with it the places to which it
+/// moves 256-bit values for want of registers. Rust aligns a frame to 16 bytes
+/// only, and a 256-bit value there could lie across two pages: at those positions
+/// of the caller's stack every call would take longer (see `accel/gcm.rs`, "What
+/// may go to the stack"). `scripts/stack_moves.sh` looks at the instructions.
+#[repr(C, align(32))]
+struct Aligned([u8; 32]);
+
+/// Makes the frame of the function that calls it aligned to 32 bytes: see
+/// [`Aligned`].
+#[inline(always)]
+fn align_frame() {
+    let mut aligned = Aligned([0; 32]);
+    core::hint::black_box(&mut aligned);
+}
+
 /// `PSHUFB` index that reverses the bytes of each half of a block: a block is then
 /// the high and the low half of `phi` (see `ghash.rs`), in that order.
 const HALVES: [u8; 16] = [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8];
@@ -116,7 +133,9 @@ unsafe fn group_quad(powers: &Powers, y: u128, blocks: &[[u8; 16]; 8], count: us
             }
         };
         let mut sums = [Sums::<Quad>::new(); 3];
-        for g in (0..lanes).step_by(4) {
+        // (Not with `step_by`, which divides by its step.)
+        let mut g = 0;
+        while g < lanes {
             // Lanes g, g + 2 in one register and g + 1, g + 3 in the other, so that
             // the unpacking below puts them in order.
             let a = _mm256_shuffle_epi8(_mm256_set_m128i(block(g + 2), block(g)), halves);
@@ -138,6 +157,7 @@ unsafe fn group_quad(powers: &Powers, y: u128, blocks: &[[u8; 16]; 8], count: us
             sums[0].add(Quad(lo), power(0));
             sums[1].add(Quad(hi), power(1));
             sums[2].add(Quad(_mm256_xor_si256(lo, hi)), power(2));
+            g += 4;
         }
         reduce_sums(&sums)
     }
@@ -182,6 +202,60 @@ unsafe fn group_clmul(powers: &Powers, y: u128, blocks: &[[u8; 16]; 8], count: u
     }
 }
 
+/// The reduced product of two entries of the table, `a * b * y^-128`, with
+/// `PCLMULQDQ`: the entry of the summed exponent.
+///
+/// # Safety
+///
+/// PCLMULQDQ.
+#[inline(always)]
+unsafe fn product_clmul(a: u128, b: u128) -> u128 {
+    // SAFETY: the caller's PCLMULQDQ; SSE2.
+    unsafe {
+        let v = |x: u128| _mm_set_epi64x((x >> 64) as i64, x as i64);
+        let (a, b) = (v(a), v(b));
+        let sum = |x: __m128i| _mm_xor_si128(x, _mm_shuffle_epi32::<0x4E>(x));
+        let wide = |v: __m128i| {
+            let low = _mm_cvtsi128_si64(v) as u64;
+            let high = _mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)) as u64;
+            u128::from(high) << 64 | u128::from(low)
+        };
+        let lo = _mm_clmulepi64_si128::<0x00>(a, b);
+        let hi = _mm_clmulepi64_si128::<0x11>(a, b);
+        let mid = _mm_clmulepi64_si128::<0x00>(sum(a), sum(b));
+        reduce_halves(wide(lo), wide(mid), wide(hi))
+    }
+}
+
+/// `Powers::fill` with `PCLMULQDQ`: each power from two of half its exponent.
+///
+/// # Safety
+///
+/// PCLMULQDQ.
+#[inline(always)]
+unsafe fn powers_clmul(powers: &mut Powers, h: u128) {
+    let mut entry = [0u128; 9];
+    entry[1] = first_entry(h);
+    for p in 2..=8 {
+        // SAFETY: the caller's PCLMULQDQ.
+        entry[p] = unsafe { product_clmul(entry[p / 2], entry[p - p / 2]) };
+    }
+    for (p, x) in entry.iter().enumerate().skip(1) {
+        powers.set(p, *x);
+    }
+    secret_bytes::wipe(&mut entry);
+}
+
+/// `Powers::fill` with the signature of `powers_clmul`.
+///
+/// # Safety
+///
+/// None.
+#[inline(always)]
+unsafe fn powers_integer(powers: &mut Powers, h: u128) {
+    powers.fill(h);
+}
+
 /// [`ghash::group`] on two lanes (SSE2), with the signature of the others.
 ///
 /// # Safety
@@ -197,7 +271,7 @@ unsafe fn group_pair(powers: &Powers, y: u128, blocks: &[[u8; 16]; 8], count: us
 macro_rules! kernel {
     (
         $module:ident, $name:literal, [$($feature:tt),+],
-        wide: $wide:ty, narrow: $narrow:ty, group: $group:path
+        wide: $wide:ty, narrow: $narrow:ty, group: $group:path, powers: $powers:path
     ) => {
         pub(crate) mod $module {
             use super::*;
@@ -208,7 +282,7 @@ macro_rules! kernel {
                 automatic: || true,
                 supported: || $(std::arch::is_x86_feature_detected!($feature))&&+,
                 ops: Ops {
-                    setup: super::super::setup,
+                    setup: super::super::setup::<E>,
                     used: size_of::<super::super::KeyData>(),
                     seal,
                     open,
@@ -243,6 +317,21 @@ macro_rules! kernel {
                     // SAFETY: the caller's contract.
                     unsafe { group(powers, y, blocks, count) }
                 }
+                #[inline(always)]
+                unsafe fn powers(powers: &mut Powers, h: u128) {
+                    // SAFETY: the caller's contract.
+                    unsafe { fill(powers, h) }
+                }
+            }
+
+            /// # Safety
+            ///
+            /// The kernel's features.
+            #[inline(never)]
+            $(#[target_feature(enable = $feature)])+
+            unsafe fn fill(powers: &mut Powers, h: u128) {
+                // SAFETY: the features are enabled here.
+                unsafe { $powers(powers, h) }
             }
 
             /// # Safety
@@ -252,6 +341,7 @@ macro_rules! kernel {
             $(#[target_feature(enable = $feature)])+
             unsafe fn wide(keys: &RoundKeys<Native>, blocks: &mut [[u8; 16]; 16]) {
                 if <$wide as aes::Plane>::BLOCKS == 16 {
+                    align_frame();
                     // SAFETY: the features are enabled here.
                     unsafe { aes::encrypt::<$wide>(keys, blocks) }
                 }
@@ -278,6 +368,7 @@ macro_rules! kernel {
                 blocks: &[[u8; 16]; 8],
                 count: usize,
             ) -> u128 {
+                align_frame();
                 // SAFETY: the features are enabled here.
                 unsafe { $group(powers, y, blocks, count) }
             }
@@ -320,19 +411,19 @@ macro_rules! kernel {
 
 kernel! {
     avx2_clmul, "bitsliced-avx2-pclmulqdq", ["avx2", "pclmulqdq"],
-    wide: W, narrow: ssse3::V, group: group_clmul
+    wide: W, narrow: ssse3::V, group: group_clmul, powers: powers_clmul
 }
 kernel! {
     avx2_only, "bitsliced-avx2", ["avx2"],
-    wide: W, narrow: ssse3::V, group: group_quad
+    wide: W, narrow: ssse3::V, group: group_quad, powers: powers_integer
 }
 kernel! {
     ssse3_clmul, "bitsliced-ssse3-pclmulqdq", ["ssse3", "pclmulqdq"],
-    wide: ssse3::V, narrow: ssse3::V, group: group_clmul
+    wide: ssse3::V, narrow: ssse3::V, group: group_clmul, powers: powers_clmul
 }
 kernel! {
     ssse3_only, "bitsliced-ssse3", ["ssse3"],
-    wide: ssse3::V, narrow: ssse3::V, group: group_pair
+    wide: ssse3::V, narrow: ssse3::V, group: group_pair, powers: powers_integer
 }
 
 /// The kernels of this module, in the order of preference.

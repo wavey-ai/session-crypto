@@ -1,6 +1,9 @@
 #!/bin/bash
 # Fails if an AES-GCM kernel for x86-64 moves a 256-bit or 512-bit value to or
-# from the stack at an address that need not be a multiple of its size. Such a
+# from the stack at an address that need not be a multiple of its size: the
+# entry points of the kernels with AES instructions, and the functions with
+# 256-bit vectors of the `bitsliced-avx2` kernels, whose frames are aligned to
+# 32 bytes for this. Such a
 # value can lie across two pages, and at those positions of the caller's stack
 # every message then takes up to twice as long (`gcm.rs`, "What may go to the
 # stack"). No test of the results can notice it. Needs `objdump`; x86-64.
@@ -16,7 +19,8 @@ bin=${1:-$(cargo build --release -p aes-gcm-simd --example all_kernels --message
 objdump -d --no-show-raw-insn -M intel "$bin" | awk '
   /^[0-9a-f]+ <.*>:$/ {
     # The entry points themselves, not closures in them, in either mangling.
-    kernel = $2 ~ /12aes_gcm_simd5accel(3x86|10x86_avx512).*4(seal|open)(17h[0-9a-f]+E)?(\.llvm\.[0-9]+)?>:$/
+    kernel = $2 ~ /12aes_gcm_simd5accel(3x86|10x86_avx512).*4(seal|open)(17h[0-9a-f]+E)?(\.llvm\.[0-9]+)?>:$/ ||
+      $2 ~ /12aes_gcm_simd4soft3x86[0-9]+avx2_(clmul|only)(4wide|5group)(17h[0-9a-f]+E)?(\.llvm\.[0-9]+)?>:$/
     if (kernel) { name = $2; count[name] = 0; entries++ }
     stack = "\\[rsp"
   }
@@ -26,7 +30,7 @@ objdump -d --no-show-raw-insn -M intel "$bin" | awk '
   END {
     for (name in count) if (count[name]) { bad = 1; print count[name], name }
     print entries + 0, "entry points looked at"
-    # Five kernels, which seal and open.
-    if (entries != 10 || bad) { print "STACK MOVES: FAILED"; exit 1 }
+    # Five kernels, which seal and open; two with 16 blocks and two kinds of GHASH.
+    if (entries != 14 || bad) { print "STACK MOVES: FAILED"; exit 1 }
     print "STACK MOVES: OK"
   }'

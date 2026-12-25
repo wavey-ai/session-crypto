@@ -83,7 +83,7 @@ fn reduce(hi: u128, lo: u128) -> u128 {
 /// `phi(H) * y mod P` from `phi(H)`, the entry of `H` itself: a shift, and the bit
 /// shifted out reduced by `P`'s lower terms, selected by a mask and not by a
 /// branch.
-fn first_entry(h: u128) -> u128 {
+pub(crate) fn first_entry(h: u128) -> u128 {
     let carry = 0u128.wrapping_sub(h >> 127);
     (h << 1) ^ (carry & ((0xC2 << 120) | 1))
 }
@@ -403,8 +403,10 @@ mod narrow {
     }
 
     /// Two lanes of 64 bits.
-    pub(super) trait Pair: Lanes {
+    pub(crate) trait Pair: Lanes {
         fn new(a: u64, b: u64) -> Self;
+        /// The two lanes.
+        fn lanes(self) -> [u64; 2];
         /// Two blocks as `phi`: the low halves, and the high ones.
         fn load(a: &[u8; 16], b: &[u8; 16]) -> [Self; 2];
     }
@@ -466,6 +468,10 @@ mod narrow {
         #[inline(always)]
         fn new(a: u64, b: u64) -> Self {
             Scalar([a, b])
+        }
+        #[inline(always)]
+        fn lanes(self) -> [u64; 2] {
+            self.0
         }
         #[inline(always)]
         fn load(a: &[u8; 16], b: &[u8; 16]) -> [Self; 2] {
@@ -560,6 +566,13 @@ mod narrow {
                 unsafe { V(_mm_set_epi64x(b as i64, a as i64)) }
             }
             #[inline(always)]
+            fn lanes(self) -> [u64; 2] {
+                let mut x = [0u64; 2];
+                // SAFETY: as above; the store is of the 16 bytes of `x`.
+                unsafe { _mm_storeu_si128(x.as_mut_ptr().cast(), self.0) };
+                x
+            }
+            #[inline(always)]
             fn load(a: &[u8; 16], b: &[u8; 16]) -> [Self; 2] {
                 // SAFETY: as above; each load is of the 16 bytes of a block.
                 unsafe {
@@ -620,6 +633,13 @@ mod narrow {
         /// The sum of the lanes.
         #[inline(always)]
         pub(crate) fn total(&self) -> u128 {
+            let (lo, hi) = self.halves();
+            u128::from(hi.fold()) << 64 | u128::from(lo.fold())
+        }
+
+        /// The low and the high halves of the products in each lane.
+        #[inline(always)]
+        fn halves(&self) -> (V, V) {
             let (mut lo, mut hi) = (V::splat(0), V::splat(0));
             let [low, high, both] = &self.0;
             for (c, ((&low, &high), &both)) in low.iter().zip(high).zip(both).enumerate() {
@@ -629,7 +649,20 @@ mod narrow {
                 lo = lo | ((low ^ mid.up()) & mask);
                 hi = hi | ((high ^ mid.down()) & mask);
             }
-            u128::from(hi.fold()) << 64 | u128::from(lo.fold())
+            (lo, hi)
+        }
+    }
+
+    impl<V: Pair> Sums<V> {
+        /// The product in each of the two lanes, by itself.
+        #[inline(always)]
+        fn totals(&self) -> [u128; 2] {
+            let (lo, hi) = self.halves();
+            let ([lo0, lo1], [hi0, hi1]) = (lo.lanes(), hi.lanes());
+            [
+                u128::from(hi0) << 64 | u128::from(lo0),
+                u128::from(hi1) << 64 | u128::from(lo1),
+            ]
         }
     }
 
@@ -657,19 +690,25 @@ mod narrow {
         /// Fills the table from `h = phi(AES_K(0))`.
         pub(crate) fn fill(&mut self, h: u128) {
             self.set(1, first_entry(h));
-            for p in 2..=8 {
-                // The product of two entries is the entry of the summed exponent.
-                let ([a, b], halves) = ([8 - p / 2, 8 - (p - p / 2)], &self.0);
+            // The product of two entries is the entry of the summed exponent. Two
+            // products at a time, one in each lane: `H^2` (twice), then `H^3` and
+            // `H^4`, `H^5` and `H^6`, `H^7` and `H^8`, each from two powers of half
+            // its exponent, which are there by then.
+            let factors = |p: usize| [8 - p / 2, 8 - (p - p / 2)];
+            for [p, q] in [[2, 2], [3, 4], [5, 6], [7, 8]] {
+                let ([a, b], [c, d]) = (factors(p), factors(q));
                 let mut sums = [Sums::<Native>::new(); 3];
-                for (sums, half) in sums.iter_mut().zip(halves) {
-                    sums.add(Pair::new(half[a], 0), Pair::new(half[b], 0));
+                for (sums, half) in sums.iter_mut().zip(&self.0) {
+                    sums.add(Pair::new(half[a], half[c]), Pair::new(half[b], half[d]));
                 }
-                let (lo, hi, mid) = (sums[0].total(), sums[1].total(), sums[2].total());
-                self.set(p, reduce_halves(lo, mid, hi));
+                let [lo, hi, mid] = [sums[0].totals(), sums[1].totals(), sums[2].totals()];
+                self.set(p, reduce_halves(lo[0], mid[0], hi[0]));
+                self.set(q, reduce_halves(lo[1], mid[1], hi[1]));
             }
         }
 
-        fn set(&mut self, p: usize, x: u128) {
+        /// Writes the entry of `H^p`, `x = phi(H^p) * y`.
+        pub(crate) fn set(&mut self, p: usize, x: u128) {
             let (hi, lo) = ((x >> 64) as u64, x as u64);
             for (halves, x) in self.0.iter_mut().zip([lo, hi, lo ^ hi]) {
                 halves[8 - p] = x;
