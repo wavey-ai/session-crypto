@@ -5,8 +5,9 @@
 //! | System | Source |
 //! |---|---|
 //! | Linux, Android | system call `getrandom` (Linux 3.17), flags 0 |
-//! | FreeBSD | `getrandom` (12.0), flags 0 |
-//! | macOS | `getentropy` (10.12) |
+//! | FreeBSD, DragonFly, NetBSD, illumos | `getrandom` (12.0, 5.7, 10.0, 2015), flags 0 |
+//! | Solaris | `getrandom` (11.3), `GRND_RANDOM`: without it, it does not wait |
+//! | macOS, OpenBSD, WASI | `getentropy` (10.12, 5.6, wasi-libc) |
 //! | iOS, tvOS, watchOS, visionOS | `CCRandomGenerateBytes`; `getentropy` is not public there |
 //! | Windows | `ProcessPrng` (Windows 10) |
 //!
@@ -14,7 +15,8 @@
 //! enough entropy. There is no other source if one fails, no `/dev/urandom` and
 //! no processor instruction, and no state in the process that a `fork` would
 //! duplicate (but for what `CCRandomGenerateBytes` does itself). A system that is
-//! not in the table is a compile error.
+//! not in the table is a compile error. The tests of this workspace run on Linux,
+//! macOS and Windows only; for the others it is checked that it compiles.
 
 use crate::wipe_slice;
 use std::io;
@@ -110,16 +112,33 @@ mod system {
         355
     } else if cfg!(target_arch = "arm") {
         384
+    } else if cfg!(all(target_arch = "x86_64", target_pointer_width = "32")) {
+        // The bit that marks a call of the x32 interface.
+        0x4000_0000 + 318
     } else if cfg!(any(
         target_arch = "aarch64",
         target_arch = "riscv64",
-        target_arch = "loongarch64"
+        target_arch = "riscv32",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+        target_arch = "hexagon"
     )) {
         278
-    } else if cfg!(target_arch = "powerpc64") {
+    } else if cfg!(any(target_arch = "powerpc64", target_arch = "powerpc")) {
         359
     } else if cfg!(target_arch = "s390x") {
         349
+    } else if cfg!(any(target_arch = "mips", target_arch = "mips32r6")) {
+        4000 + 353
+    } else if cfg!(all(
+        any(target_arch = "mips64", target_arch = "mips64r6"),
+        target_pointer_width = "64"
+    )) {
+        5000 + 313
+    } else if cfg!(any(target_arch = "sparc64", target_arch = "sparc")) {
+        347
+    } else if cfg!(target_arch = "m68k") {
+        352
     } else {
         panic!("the number of the system call getrandom is not known for this processor")
     };
@@ -143,7 +162,12 @@ mod system {
     }
 }
 
-#[cfg(target_os = "freebsd")]
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "illumos"
+))]
 mod system {
     use core::ffi::{c_uint, c_void};
     use std::io;
@@ -164,37 +188,66 @@ mod system {
     }
 }
 
+#[cfg(target_os = "solaris")]
+mod system {
+    use core::ffi::{c_uint, c_void};
+    use std::io;
+
+    // SAFETY: as declared in <sys/random.h>; `ssize_t` is an `isize`.
+    unsafe extern "C" {
+        fn getrandom(bytes: *mut c_void, len: usize, flags: c_uint) -> isize;
+    }
+
+    const GRND_RANDOM: c_uint = 2;
+
+    /// It refuses to do more at once.
+    pub const MOST: usize = 1024;
+
+    pub fn fill(bytes: &mut [u8]) -> io::Result<usize> {
+        // SAFETY: it writes at most `len` bytes to the pointer, which is valid
+        // for as many.
+        match unsafe { getrandom(bytes.as_mut_ptr().cast(), bytes.len(), GRND_RANDOM) } {
+            // Here, and only here, that is how it reports an error.
+            ..=0 => Err(io::Error::last_os_error()),
+            n => Ok(n.unsigned_abs()),
+        }
+    }
+}
+
+#[cfg(any(target_os = "openbsd", target_os = "wasi"))]
+use entropy as system;
+
+#[cfg(any(target_os = "macos", target_os = "openbsd", target_os = "wasi"))]
+mod entropy {
+    use core::ffi::{c_int, c_void};
+    use std::io;
+
+    // SAFETY: as declared in <sys/random.h> or <unistd.h>.
+    unsafe extern "C" {
+        fn getentropy(bytes: *mut c_void, len: usize) -> c_int;
+    }
+
+    /// It refuses to do more at once.
+    pub const MOST: usize = 256;
+
+    pub fn fill(bytes: &mut [u8]) -> io::Result<usize> {
+        // SAFETY: it writes `len` bytes to the pointer, which is valid for as
+        // many.
+        match unsafe { getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } {
+            0 => Ok(bytes.len()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 mod system {
+    #[cfg(target_os = "macos")]
+    pub use super::entropy::{fill, MOST};
     #[cfg(all(target_os = "macos", test))]
     pub use common_crypto::fill as fill_common_crypto;
     #[cfg(not(target_os = "macos"))]
     pub use common_crypto::{fill, MOST};
-    #[cfg(target_os = "macos")]
-    pub use entropy::{fill, MOST};
-
-    #[cfg(target_os = "macos")]
-    mod entropy {
-        use core::ffi::{c_int, c_void};
-        use std::io;
-
-        // SAFETY: as declared in <sys/random.h>.
-        unsafe extern "C" {
-            fn getentropy(bytes: *mut c_void, len: usize) -> c_int;
-        }
-
-        /// It refuses to do more at once.
-        pub const MOST: usize = 256;
-
-        pub fn fill(bytes: &mut [u8]) -> io::Result<usize> {
-            // SAFETY: it writes `len` bytes to the pointer, which is valid for as
-            // many.
-            match unsafe { getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } {
-                0 => Ok(bytes.len()),
-                _ => Err(io::Error::last_os_error()),
-            }
-        }
-    }
 
     #[cfg(any(not(target_os = "macos"), test))]
     mod common_crypto {
@@ -269,6 +322,12 @@ mod system {
     target_os = "linux",
     target_os = "android",
     target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "illumos",
+    target_os = "solaris",
+    target_os = "openbsd",
+    target_os = "wasi",
     target_vendor = "apple",
     windows
 )))]
