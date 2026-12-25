@@ -57,7 +57,7 @@ fn a_copy_on_the_stack_is_found() {
         let mut copy = *secret;
         std::hint::black_box(&mut copy);
     }
-    let left = left_behind(SECRETS, |s| leave(s));
+    let left = left_behind(SECRETS, leave);
     println!("counter-example: {} words", left.len());
     if !cfg!(debug_assertions) {
         assert!(left.iter().any(|l| l.first_is_part_of(&SECRETS[0])));

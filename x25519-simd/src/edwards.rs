@@ -277,7 +277,11 @@ pub(crate) fn base_multiple(scalar: &[u8; 32]) -> [u64; 4] {
     for j in 1..32 {
         sum = sum.add(&look_up(j, e[2 * j + 1]).loose());
     }
-    sum = sum.double::<false>().double::<false>().double::<false>().double::<true>();
+    sum = sum
+        .double::<false>()
+        .double::<false>()
+        .double::<false>()
+        .double::<true>();
     for j in 0..32 {
         sum = sum.add(&look_up(j, e[2 * j]).loose());
     }

@@ -4,7 +4,7 @@
 
 use secret_bytes::Mask;
 
-/// Four numbers of 32 bits, in lanes 0 to 3.
+/// Four numbers in lanes 0 to 3, which the multiplication takes as 32 bits.
 ///
 /// The numbers never overflow and never go below zero: that is for the caller to
 /// see to, and proved in `tens/tests.rs`, with an implementation that has ranges in

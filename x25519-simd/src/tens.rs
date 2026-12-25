@@ -1,5 +1,7 @@
 //! Four numbers modulo p = 2^255 - 19 side by side, in ten limbs of 26 and 25 bits,
-//! for processors that multiply 32 by 32 bits in every lane of a vector: AVX2, NEON.
+//! for processors that multiply 32 by 32 bits in every lane of a vector: AVX2.
+//! (NEON could do the same; on the Apple M4 it was slower than the scalar code, 22
+//! against 14 µs in one measurement, and is not here.)
 //!
 //! The way to write the numbers is that of D. J. Bernstein, "Curve25519: new
 //! Diffie-Hellman speed records" (PKC 2006), section 3, without his signs: limb `i`
