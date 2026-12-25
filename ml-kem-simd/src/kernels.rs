@@ -26,6 +26,20 @@ fn inner<S: Simd>(s: S, table: &'static [[[i16; 128]; 2]; 4], len: usize, i: usi
     [s.constant(w, i), s.constant(w_round, i)]
 }
 
+/// A layer between vectors, with this number of blocks. Loops with constant bounds, one
+/// function for each layer, so that the compiler unrolls all of it.
+#[inline(always)]
+fn forward_layer<S: Simd, const H: usize, const BLOCKS: usize>(s: S, v: &mut [S::V; H]) {
+    let len = H / BLOCKS / 2;
+    for block in 0..BLOCKS {
+        let zeta = s.factor(S::ZETAS.forward[BLOCKS + block]);
+        for k in 0..len {
+            let at = 2 * len * block + k;
+            (v[at], v[at + len]) = forward(s, v[at], v[at + len], zeta);
+        }
+    }
+}
+
 /// The layers between vectors that are more than one apart, on `H` vectors, every
 /// other one of the polynomial.
 #[inline(always)]
@@ -35,15 +49,13 @@ fn forward_outer<S: Simd, const H: usize>(s: S, p: &mut [i16; N]) {
         for (k, v) in v.iter_mut().enumerate() {
             *v = s.load(p, 2 * k + column);
         }
-        for layer in 0..H.trailing_zeros() {
-            let (blocks, len) = (1 << layer, H >> (layer + 1));
-            for block in 0..blocks {
-                let zeta = s.factor(S::ZETAS.forward[blocks + block]);
-                for k in 0..len {
-                    let at = 2 * len * block + k;
-                    (v[at], v[at + len]) = forward(s, v[at], v[at + len], zeta);
-                }
-            }
+        forward_layer::<S, H, 1>(s, &mut v);
+        forward_layer::<S, H, 2>(s, &mut v);
+        if H >= 8 {
+            forward_layer::<S, H, 4>(s, &mut v);
+        }
+        if H >= 16 {
+            forward_layer::<S, H, 8>(s, &mut v);
         }
         for (k, v) in v.iter().enumerate() {
             s.store(p, 2 * k + column, *v);
@@ -84,28 +96,40 @@ pub(crate) fn ntt<S: Simd>(s: S, p: &mut Poly) {
     }
 }
 
+/// The counterpart of `forward_layer`.
+#[inline(always)]
+fn backward_layer<S: Simd, const H: usize, const BLOCKS: usize>(s: S, v: &mut [S::V; H]) {
+    let one = s.factor(Factor::ONE);
+    let len = H / BLOCKS / 2;
+    for block in 0..BLOCKS {
+        let zeta = s.factor(S::ZETAS.inverse[BLOCKS + block]);
+        for k in 0..len {
+            let at = 2 * len * block + k;
+            (v[at], v[at + len]) = backward(s, v[at], v[at + len], zeta);
+            if BLOCKS == 4 {
+                // The layer of block length 32: see `inverse_ntt`.
+                v[at] = s.mul(v[at], one);
+            }
+        }
+    }
+}
+
 /// The counterpart of `forward_outer`.
 #[inline(always)]
 fn backward_outer<S: Simd, const H: usize>(s: S, p: &mut [i16; N]) {
-    let one = s.factor(Factor::ONE);
     for column in 0..2 {
         let mut v = [s.splat(0); H];
         for (k, v) in v.iter_mut().enumerate() {
             *v = s.load(p, 2 * k + column);
         }
-        for layer in (0..H.trailing_zeros()).rev() {
-            let (blocks, len) = (1 << layer, H >> (layer + 1));
-            for block in 0..blocks {
-                let zeta = s.factor(S::ZETAS.inverse[blocks + block]);
-                for k in 0..len {
-                    let at = 2 * len * block + k;
-                    (v[at], v[at + len]) = backward(s, v[at], v[at + len], zeta);
-                    if 128 / blocks == 32 {
-                        v[at] = s.mul(v[at], one);
-                    }
-                }
-            }
+        if H >= 16 {
+            backward_layer::<S, H, 8>(s, &mut v);
         }
+        if H >= 8 {
+            backward_layer::<S, H, 4>(s, &mut v);
+        }
+        backward_layer::<S, H, 2>(s, &mut v);
+        backward_layer::<S, H, 1>(s, &mut v);
         for (k, v) in v.iter().enumerate() {
             s.store(p, 2 * k + column, *v);
         }
