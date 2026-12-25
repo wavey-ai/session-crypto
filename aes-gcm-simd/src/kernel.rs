@@ -125,7 +125,15 @@ static KERNELS: [&Imp; 0] = [];
 /// | `aesni`                  | x86_64, x86 | AES-NI, PCLMULQDQ, SSSE3, SSE4.1     | yes       |
 /// | `neon-aes`               | aarch64 | NEON, AES, PMULL                     | yes       |
 /// | `neon-aes-eor3`          | aarch64 | NEON, AES, PMULL, SHA3 (for `EOR3`)  | no        |
+/// | `bitsliced-avx2-pclmulqdq` | x86_64 | AVX2, PCLMULQDQ: bitsliced AES on 16 blocks | yes |
+/// | `bitsliced-avx2`         | x86_64  | AVX2: bitsliced AES, GHASH with integer multiplications | yes |
+/// | `bitsliced-ssse3-pclmulqdq` | x86_64 | SSSE3, PCLMULQDQ: bitsliced AES on 8 blocks | yes |
+/// | `bitsliced-ssse3`        | x86_64  | SSSE3: bitsliced AES, GHASH with integer multiplications | yes |
 /// | `portable`               | any     | none: bitsliced AES, GHASH with integer multiplications | yes, last |
+///
+/// The `bitsliced-*` kernels and `portable` use no AES instruction; where the
+/// processor has AES-NI they come after the kernels that use it, so they run
+/// there only if they are asked for, or if all of those fail their self-test.
 ///
 /// `vaes-vpclmulqdq-avx512` is chosen automatically only on AMD family 0x1A,
 /// Zen 5, the one it was measured on. Zen 4 splits 512-bit vectors in two, and

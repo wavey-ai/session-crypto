@@ -639,7 +639,7 @@ mod narrow {
 
         /// The low and the high halves of the products in each lane.
         #[inline(always)]
-        fn halves(&self) -> (V, V) {
+        pub(crate) fn halves(&self) -> (V, V) {
             let (mut lo, mut hi) = (V::splat(0), V::splat(0));
             let [low, high, both] = &self.0;
             for (c, ((&low, &high), &both)) in low.iter().zip(high).zip(both).enumerate() {

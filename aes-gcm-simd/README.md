@@ -94,7 +94,7 @@ stack.
 `portable` and the four `bitsliced-*` kernels, written for this crate, from the
 standards and these papers:
 
-- AES in bitsliced form, eight blocks at a time, after Käsper and Schwabe,
+- AES in bitsliced form, eight blocks at a time (sixteen in `bitsliced-avx2`), after Käsper and Schwabe,
   "Faster and Timing-Attack Resistant AES-GCM" (CHES 2009), with the
   "fixslicing" of Adomnicai and Peyrin, "Fixslicing AES-like Ciphers" (TCHES
   2021/1), so that ShiftRows costs nothing; the S-box is the circuit of 115 gates
@@ -121,7 +121,13 @@ standards and these papers:
   some processors and virtual machines have without AES-NI.
 - All five share the key (its round keys in bitsliced form, about 2 KiB), the
   code that makes counter blocks, hashes and checks the tag, and the order:
-  the tag first, then the plaintext.
+  the tag first, then the plaintext. A kernel sets up the key with its own AES
+  and products; the two `-pclmulqdq` kernels compute the powers of the hash key
+  with PCLMULQDQ.
+- The functions of `bitsliced-avx2` that move 256-bit values to the stack align
+  their frame to 32 bytes (one local of that alignment makes the compiler do it),
+  so that none of those values lies across two pages; `scripts/stack_moves.sh`
+  looks at them.
 
 No table is indexed and no branch is taken on a secret; this relies on
 multiplication taking the same time for all operands, which holds on the
@@ -217,13 +223,14 @@ portable one included:
   with the same settings);
 - `tests/memcheck.rs` (`tools/memcheck.sh aes-gcm-simd`): valgrind reports no
   branch and no address made from the key or the plaintext in `aesni`,
-  `aesni-avx` and `portable`. Valgrind 3.25 cannot run VAES, wide VPCLMULQDQ
-  or AVX-512.
+  `aesni-avx`, the four `bitsliced-*` kernels and `portable`. Valgrind 3.25
+  cannot run VAES, wide VPCLMULQDQ or AVX-512.
 
 A reviewer also ran every kernel, those that valgrind cannot run included, one
 instruction at a time with pairs of keys and plaintexts, on Zen 5 and for AArch64
 in QEMU: the same instructions in the same order at the same addresses, and no
-conditional jump on a flag that differed. That program is not in this repository.
+conditional jump on a flag that differed. That program is not in this repository,
+and the `bitsliced-*` kernels, which came later, were not run through it.
 
 Scripts, for a build machine: `scripts/x86_64_builds.sh` (the residue test and
 `stack_moves.sh` in 35 builds), `scripts/stack_moves.sh` (no wide vector moved
@@ -252,4 +259,4 @@ fast kernels; the portable kernel builds anywhere.
 
 The fast kernels, the self-test, the tests and the scripts come from the owner's
 own wavey-rt (`wip/cipher-stack`, e054991) and the crate made from it (24ecc18),
-MIT. The portable kernel is new. `tests/data/`: see `tests/data/SOURCES.md`.
+MIT. The portable and the `bitsliced-*` kernels are new. `tests/data/`: see `tests/data/SOURCES.md`.

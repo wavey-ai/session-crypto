@@ -89,6 +89,25 @@ pub(crate) unsafe trait Plane:
 pub(crate) trait Stored: Plane<Key = Self> {
     /// The planes of eight copies of `block`: every bit spread to all blocks.
     fn broadcast(block: &[u8; 16]) -> [Self; 8];
+
+    /// Round key `rk` in the form `rep_j` (see "Fixslicing"), plus `constant` in
+    /// every byte, as [`Stored::broadcast`] gives it.
+    #[inline(always)]
+    fn round_key(rk: &[u8; 16], j: u32, constant: u8) -> [Self; 8] {
+        // Row `r` of the state, bytes `r + 4c`, turned by `j * r` columns:
+        // `rep[r][c] = rk[r][c - j * r]`, with column `c` in byte `c` of a word.
+        let mut rep = [0u8; 16];
+        for r in 0..4 {
+            let row = u32::from_le_bytes([rk[r], rk[r + 4], rk[r + 8], rk[r + 12]]);
+            let row = row.rotate_left(8 * ((j * r as u32) % 4)).to_le_bytes();
+            for c in 0..4 {
+                rep[r + 4 * c] = row[c] ^ constant;
+            }
+        }
+        let planes = Self::broadcast(&rep);
+        secret_bytes::wipe(&mut rep);
+        planes
+    }
 }
 
 /// The S-box without its constant, `A * x^-1` (FIPS 197 §5.1.1), on bit `i`
@@ -354,20 +373,7 @@ pub(crate) fn schedule(key: &[u8; 32], out: &mut [[u8; 16]; 15]) {
 /// round but the first.
 pub(crate) fn expand<P: Stored>(round_keys: &[[u8; 16]; 15], out: &mut RoundKeys<P>) {
     for (i, (rk, out)) in round_keys.iter().zip(out.iter_mut()).enumerate() {
-        // Row `r` of the state, bytes `r + 4c`, turned by `j * r` columns:
-        // `rep[r][c] = rk[r][c - j * r]`, with column `c` in byte `c` of a word.
-        let j = (i % 4) as u32;
-        let constant = if i > 0 { 0x63 } else { 0 };
-        let mut rep = [0u8; 16];
-        for r in 0..4 {
-            let row = u32::from_le_bytes([rk[r], rk[r + 4], rk[r + 8], rk[r + 12]]);
-            let row = row.rotate_left(8 * ((j * r as u32) % 4)).to_le_bytes();
-            for c in 0..4 {
-                rep[r + 4 * c] = row[c] ^ constant;
-            }
-        }
-        *out = P::broadcast(&rep);
-        secret_bytes::wipe(&mut rep);
+        *out = P::round_key(rk, (i % 4) as u32, if i > 0 { 0x63 } else { 0 });
     }
 }
 
@@ -946,11 +952,49 @@ mod sse2 {
             unsafe {
                 // SAFETY: 16 readable bytes.
                 let x = transpose_bytes(_mm_loadu_si128(block.as_ptr().cast()));
-                core::array::from_fn(|i| {
-                    let bit = _mm_set1_epi8(1 << i);
-                    V(_mm_cmpeq_epi8(_mm_and_si128(x, bit), bit))
-                })
+                spread(x)
             }
+        }
+
+        #[inline(always)]
+        fn round_key(rk: &[u8; 16], j: u32, constant: u8) -> [Self; 8] {
+            // SAFETY: as above.
+            unsafe {
+                // Lane `r` is row `r`, with column `c` in byte `c`: turning the row
+                // by `j * r` columns rotates the lane left by `8 * j * r` bits.
+                let x = transpose_bytes(_mm_loadu_si128(rk.as_ptr().cast()));
+                let left = |n: u32| match n % 4 {
+                    0 => x,
+                    1 => _mm_or_si128(_mm_slli_epi32::<8>(x), _mm_srli_epi32::<24>(x)),
+                    2 => _mm_or_si128(_mm_slli_epi32::<16>(x), _mm_srli_epi32::<16>(x)),
+                    _ => _mm_or_si128(_mm_slli_epi32::<24>(x), _mm_srli_epi32::<8>(x)),
+                };
+                let lane = |r: i32| {
+                    _mm_set_epi32(
+                        -i32::from(r == 3),
+                        -i32::from(r == 2),
+                        -i32::from(r == 1),
+                        -i32::from(r == 0),
+                    )
+                };
+                let mut turned = _mm_and_si128(x, lane(0));
+                for r in 1..4u32 {
+                    turned = _mm_or_si128(turned, _mm_and_si128(left(j * r), lane(r as i32)));
+                }
+                spread(_mm_xor_si128(turned, _mm_set1_epi8(constant as i8)))
+            }
+        }
+    }
+
+    /// Bit `i` of every byte of `x` to all of plane `i`.
+    #[inline(always)]
+    fn spread(x: __m128i) -> [V; 8] {
+        // SAFETY: as above.
+        unsafe {
+            core::array::from_fn(|i| {
+                let bit = _mm_set1_epi8(1 << i);
+                V(_mm_cmpeq_epi8(_mm_and_si128(x, bit), bit))
+            })
         }
     }
 }

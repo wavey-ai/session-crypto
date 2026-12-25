@@ -707,6 +707,25 @@ pub(crate) mod tests {
             assert_eq!(wide(Plane::rho::<2>), halves(Plane::rho::<2>));
             assert_eq!(wide(Plane::rho2::<1>), halves(Plane::rho2::<1>));
         }
+        // Round keys in each form, turned by each number of columns.
+        fn round_key<P: Stored>(rk: &[u8; 16], j: u32, constant: u8) -> [[u8; 16]; 8] {
+            let mut out = [[0; 16]; 8];
+            P::unpack(&P::round_key(rk, j, constant), &mut out);
+            out
+        }
+        for (j, rk) in blocks.iter().enumerate() {
+            let (j, constant) = ((j % 4) as u32, [0, 0x63][j / 4]);
+            let want = round_key::<Wide>(rk, j, constant);
+            assert_eq!(round_key::<Rows>(rk, j, constant), want);
+            assert_eq!(round_key::<aes::Native>(rk, j, constant), want);
+            let mut turned = [0u8; 16];
+            for r in 0..4 {
+                for c in 0..4 {
+                    turned[r + 4 * c] = rk[r + 4 * ((c + 4 - (j as usize * r) % 4) % 4)] ^ constant;
+                }
+            }
+            assert_eq!(want, [turned; 8]);
+        }
         // rho by one row and one column, by its definition on the state.
         let moved = via::<Wide>(&blocks, |p| p.rho::<1>());
         for (b, m) in blocks.iter().zip(&moved) {

@@ -746,7 +746,8 @@ fn selection_skips_a_kernel_that_fails_its_self_test() {
 }
 
 /// Every kernel of this CPU, the ones without AES instructions included, is
-/// refused once one bit of its tags is wrong, and the next sound one is chosen.
+/// refused once one bit of its tags is wrong, and the next sound one is chosen
+/// (if it is one that is chosen automatically at all).
 #[test]
 fn selection_skips_any_kernel_with_a_wrong_tag() {
     /// Kernel `I` of `Kernel::all()`, but for one bit of the tag of a sealed
@@ -790,7 +791,9 @@ fn selection_skips_any_kernel_with_a_wrong_tag() {
         );
         assert!(!bad.self_test(), "{kernel}");
         assert!(kernel.self_test(), "{kernel}");
-        assert_eq!(Kernel::first_sound([bad, kernel].into_iter()), (1, kernel));
+        if kernel.is_automatic() {
+            assert_eq!(Kernel::first_sound([bad, kernel].into_iter()), (1, kernel));
+        }
         refused += 1;
     }
     assert_eq!(refused, kernels().count());

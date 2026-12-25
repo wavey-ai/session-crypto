@@ -246,6 +246,58 @@ unsafe fn powers_clmul(powers: &mut Powers, h: u128) {
     secret_bytes::wipe(&mut entry);
 }
 
+/// `Powers::fill` on four lanes (AVX2): the 64-bit products of Karatsuba for
+/// `H^2`, then for `H^3` and `H^4`, then for `H^5` to `H^8`, each power from two
+/// of half its exponent, which are there by then; three, six and twelve products
+/// in one, two and three registers.
+///
+/// # Safety
+///
+/// AVX2.
+#[inline(always)]
+unsafe fn powers_quad(powers: &mut Powers, h: u128) {
+    powers.set(1, first_entry(h));
+    for (first, count) in [(2, 1), (3, 2), (5, 4)] {
+        // Product `3k + half` is that of the halves `half` (low, high, their sum)
+        // of power `first + k`.
+        let mut x = [0u64; 12];
+        let mut y = [0u64; 12];
+        for k in 0..count {
+            let p = first + k;
+            for half in 0..3 {
+                x[3 * k + half] = powers.0[half][8 - p / 2];
+                y[3 * k + half] = powers.0[half][8 - (p - p / 2)];
+            }
+        }
+        let mut lo = [0u64; 12];
+        let mut hi = [0u64; 12];
+        let mut at = 0;
+        while at < 3 * count {
+            // SAFETY: the caller's AVX2; 4 of 12 values from `at <= 8` on.
+            unsafe {
+                let load = |v: &[u64; 12]| Quad(_mm256_loadu_si256(v[at..].as_ptr().cast()));
+                let mut sums = Sums::<Quad>::new();
+                sums.add(load(&x), load(&y));
+                let (l, h) = sums.halves();
+                _mm256_storeu_si256(lo[at..].as_mut_ptr().cast(), l.0);
+                _mm256_storeu_si256(hi[at..].as_mut_ptr().cast(), h.0);
+            }
+            at += 4;
+        }
+        let wide = |i: usize| u128::from(hi[i]) << 64 | u128::from(lo[i]);
+        for k in 0..count {
+            powers.set(
+                first + k,
+                reduce_halves(wide(3 * k), wide(3 * k + 2), wide(3 * k + 1)),
+            );
+        }
+        secret_bytes::wipe(&mut lo);
+        secret_bytes::wipe(&mut hi);
+        secret_bytes::wipe(&mut x);
+        secret_bytes::wipe(&mut y);
+    }
+}
+
 /// `Powers::fill` with the signature of `powers_clmul`.
 ///
 /// # Safety
@@ -415,7 +467,7 @@ kernel! {
 }
 kernel! {
     avx2_only, "bitsliced-avx2", ["avx2"],
-    wide: W, narrow: ssse3::V, group: group_quad, powers: powers_integer
+    wide: W, narrow: ssse3::V, group: group_quad, powers: powers_quad
 }
 kernel! {
     ssse3_clmul, "bitsliced-ssse3-pclmulqdq", ["ssse3", "pclmulqdq"],
