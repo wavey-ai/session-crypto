@@ -5,6 +5,8 @@
 //! * [`hex`] and [`unhex`].
 //! * [`residue`]: what a call leaves on the stack that was made from a secret.
 //! * [`registers`]: the same for the registers.
+//! * `trace` (x86-64 Linux): whether the compiled code takes the same way and the same
+//!   addresses for every secret, one instruction after the other.
 //!
 //! All of it panics if something is not as it should be, and says where.
 
@@ -21,6 +23,8 @@ pub mod rsp;
     target_pointer_width = "64"
 ))]
 mod stack;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod trace;
 
 pub use json::Json;
 
