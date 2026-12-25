@@ -20,10 +20,18 @@ for a in "$@"; do
   [ "$before" = --example ] && name=$a
   before=$a
 done
+# Without the LTO of the profile. With it, cargo has the compiler stop before most of
+# the optimisation, vectors included, which is then for the linker to do: the assembly is
+# not what runs. `-C lto=off` alone does not change that.
+export CARGO_PROFILE_RELEASE_LTO=off
 # With link-dead-code the compiler does not leave out the functions that it would
 # rather compile where they are used.
-cargo rustc --quiet --release --package "$crate" "${what[@]}" "$@" -- --emit asm \
-  -C lto=off -C codegen-units=1 -C link-dead-code=yes
+log=$(cargo rustc --verbose --release --package "$crate" "${what[@]}" "$@" -- --emit asm \
+  -C codegen-units=1 -C link-dead-code=yes 2>&1) || { echo "$log" >&2; exit 2; }
+if grep -q linker-plugin-lto <<< "$log"; then
+  echo "the compiler left the optimisation to the linker" >&2
+  exit 2
+fi
 files=$(find "$CARGO_TARGET_DIR" -name "$name*.s" | sort)
 [ -n "$files" ] || { echo "no assembly found"; exit 2; }
 # shellcheck disable=SC2086
