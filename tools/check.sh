@@ -21,8 +21,11 @@ step cargo clippy --quiet "${packages[@]}" --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" step cargo doc --quiet --no-deps "${packages[@]}"
 step cargo test --quiet "${packages[@]}"
 step cargo test --quiet --release "${packages[@]}"
-if rustup toolchain list | grep -q '^1\.92\.0'; then
-  CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/msrv step cargo +1.92.0 check --quiet "${packages[@]}"
+# The oldest compiler that is allowed makes other code, of which the same has to hold:
+# what is left on the stack, and below, what depends on secrets.
+old=$(rustup toolchain list | grep -o -m1 '^1\.92\.0[^ ]*' || true)
+if [ -n "$old" ]; then
+  CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/msrv step cargo "+$old" test --quiet --release "${packages[@]}"
 else
   echo "== SKIPPED: Rust 1.92 is not installed here"
 fi
@@ -33,6 +36,11 @@ for c in "$@"; do
     echo "== $c has no tests/memcheck.rs"
   elif command -v valgrind > /dev/null; then
     step tools/memcheck.sh "$c" 2> >(tail -n 3 >&2)
+    if [ -n "$old" ]; then
+      echo "== the same with Rust 1.92"
+      RUSTUP_TOOLCHAIN=$old CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/msrv \
+        step tools/memcheck.sh "$c" 2> >(tail -n 3 >&2)
+    fi
   else
     echo "== SKIPPED: no valgrind here"
   fi
