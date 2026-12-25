@@ -193,9 +193,9 @@ Zen 3. They were taken before the parity was carried, see above.
 
 The tables for OpenSSL, sha3 and libcrux are also from before more of the stack was
 wiped and the kernels cleared the registers. Against the version before, in one job,
-the best of six runs of each in turn, that costs single inputs 1 to 3% on Zen 3 and
-nothing that can be seen on Zen 5, and batches up to 7% on Zen 3 and up to 10% on
-Zen 5: most for the noise of ML-KEM, which is one permutation (on Zen 3 657 instead
+the best of six runs of each in turn, single inputs took between 1% less and
+3% more on both, which is within the noise, and batches up to 7% more on Zen 3 and up
+to 10% more on Zen 5: most for the noise of ML-KEM, which is one permutation (on Zen 3 657 instead
 of 613 ns for 4 polynomials, on Zen 5 440 instead of 411 for 8). The spread between
 runs is about as large.
 
