@@ -64,15 +64,18 @@ fn with_clean_stack_cleans_up_after_a_closure() {
     });
     assert!(left.len() >= 4 * 9);
     let left = left_behind(SECRETS, |s| out = with_clean_stack::<1024, _>(|| work(s)));
-    // The answer itself may be left.
-    assert!(left
-        .iter()
-        .all(|l| l.bytes == [[0x5A, 0, 0, 0, 0, 0, 0, 0], [0xC3, 0, 0, 0, 0, 0, 0, 0]]));
+    // The answer itself may be left: one byte. What is next to it in its word is
+    // the same for both secrets.
+    for l in &left {
+        let [a, b] = l.bytes;
+        assert_eq!((a[0], b[0], &a[1..]), (0x5A, 0xC3, &b[1..]), "{left:?}");
+    }
     assert_eq!(out, 0xC3);
 }
 
 /// Each by itself. Many of them in one function may need more registers than there
-/// are, as anything may.
+/// are, as anything may. (And `look_up` does by itself, for its index, when Rust
+/// 1.92 builds for size without LTO: this test fails there.)
 #[test]
 fn comparing_and_selecting_needs_no_stack() {
     let nothing = |what: &str, call: &mut dyn FnMut(&[u8; 72])| {
@@ -87,17 +90,18 @@ fn comparing_and_selecting_needs_no_stack() {
     nothing("less", &mut |s| {
         answer = Mask::less(s[2].into(), s[3].into())
     });
-    let (mut a, mut b) = ([0u8; 72], [0u64; 9]);
+    // (All that is written to lies here, not on the stack that is searched.)
+    let (mut a, mut b, mut c) = ([0u8; 72], [0u64; 9], [0u8; 72]);
     nothing("assign", &mut |s| {
         Mask::from_bit(s[0].into()).assign(&mut a, s)
     });
     nothing("swap", &mut |s| {
-        Mask::from_bit(s[0].into()).swap(&mut a, &mut [0; 72])
+        Mask::from_bit(s[0].into()).swap(&mut a, &mut c)
     });
     let mut table = [[0u64; 9]; 4];
     table[2] = [3; 9];
     nothing("look_up", &mut |s| {
         Mask::look_up(&table, (s[4] % 4).into(), &mut b)
     });
-    let _ = black_box((answer, a, b));
+    let _ = black_box((answer, a, b, c));
 }
