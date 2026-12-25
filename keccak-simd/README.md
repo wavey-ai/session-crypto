@@ -12,9 +12,16 @@ Whole bytes only. No SHA3-224, SHA3-384, cSHAKE or KMAC.
 
 ## Kernels
 
-The 24 rounds are written once (`round!` in `src/kernels/mod.rs`), on 25 values of
-a type that holds one lane of each state it permutes, and every kernel says what
-five operations are for its type:
+Every kernel is the same 24 rounds, on 25 values of a type that holds one lane of
+each state it permutes, and says what five operations are for its type. The round is
+written in two forms, both in `src/kernels/mod.rs` and both made of `plane!`:
+
+- `round!`, which all the vector kernels use (AVX2, AVX-512, NEON);
+- `round_with_parity!`, which the two scalar kernels use. It carries the parity of the
+  columns over to the next round. This is what runs for single inputs, and for a state
+  that is left over, on every processor without AVX-512.
+
+An audit has to read both.
 
 | Kernel | States | Instructions |
 |---|---|---|
@@ -43,7 +50,7 @@ A lone state goes into a 128-bit register of AVX-512 rather than into general
 registers because that was faster on Zen 5 (about 240 against 300 ns, indicative),
 with one of its two lanes unused.
 
-The scalar kernel computes the parity of the columns for the next round while
+The scalar kernels compute the parity of the columns for the next round while
 each lane is made, in a register (`round_with_parity!`): 3% fewer instructions
 on x86-64 (354 instead of 364 in the loop with BMI, 494 instead of 509 without),
 none fewer on AArch64 (299 instead of 297). Timed against each other on Zen 3,
@@ -76,16 +83,43 @@ whole vectors was slower on both machines (stores across cache lines into the
   ×8, all instantiations) and on AArch64 (scalar, NEON); no division.
 - valgrind finds nothing in the scalar, BMI and AVX2 kernels (`tests/memcheck.rs`,
   and `memcheck_every_set` in the library, which runs each set of kernels;
-  `cargo test --lib` with the flags of `tools/memcheck.sh`). valgrind 3.25 has no
-  AVX-512, so the AVX-512 kernels were only read, see above. NEON was not run under
-  valgrind (no AArch64 Linux machine).
-- Stack: the work of every operation that permutes runs in
-  `with_clean_stack::<2048, _>`, once for the whole operation, not after each
-  permutation. The deepest kernel frame is about 1.2 kB (AVX-512 ×8 with 5 states)
-  on x86-64. `tests/residue.rs` finds nothing left in release builds on Zen 3
-  (AVX2), Zen 5 (AVX-512) and the Mac (NEON). `State::permute` wipes after each
-  call, as before.
-- Registers are not wiped.
+  `tools/memcheck.sh` runs both). valgrind 3.25 has no AVX-512. NEON was not run
+  under valgrind (no AArch64 Linux machine).
+- AVX-512: the compiled kernels were read, see above; and in a review the library was run
+  one instruction at a time, outside this repository, with four different secrets, in
+  four builds on Zen 5 (thin LTO, none, x86-64-v4, and Rust 1.92 for that processor
+  with fat LTO). All took the same instructions and the same addresses, about 0.5
+  million instructions each.
+- Built for a processor with AVX-512 (`-C target-cpu`), the copying in and out of
+  states has gather and scatter instructions. Their indices are multiples of a
+  counter, or constants, and not secret.
+- Stack: every operation runs as a whole, copying included, in a frame below its
+  caller's, and what it needed is wiped once at its end: 4,096 bytes after
+  permutations of several states, 2,048 after those of one, 1,024 and 256 after
+  copying only. The deepest kernel, AVX-512 ×8, has a frame of 1.2 kB, and of 1.8 kB
+  in a build without LTO; the functions above it have up to about 450 bytes. That does
+  not grow with the number of states: arrays that do are passed by reference, and are
+  the caller's.
+- `tests/residue.rs` looks for what differs on the stack after the same operation on
+  two secrets, and checks that no operation went further down than what it wipes. It
+  tries 1 to 17 states, 24, 30, 32 and 56, with inputs shorter than a block, as long
+  and longer. It finds nothing in release builds on Zen 3
+  (AVX2, and the scalar kernels by themselves), Zen 5 (AVX-512) and a Mac (NEON), with
+  thin LTO and without; on the first two also with `opt-level = "s"`, 2 without LTO,
+  and for the machine's own processor with fat LTO; and on Zen 5 with Rust 1.92.
+  `tools/check.sh` runs it with thin LTO and without.
+  It says nothing about other compilers or profiles: run it with yours.
+- `State::words` and `words_mut` hand out the states themselves. What a caller does with
+  them is compiled into the caller, and can leave words of them in its frame; that is
+  for the caller to wipe (`secret_bytes::with_clean_stack`).
+- Registers: every kernel ends with zeroes in all the registers that it need not
+  restore (`src/kernels/clear.rs`). Without that, a signal that comes afterwards, or a
+  panic that is caught, writes nearly all of the last states to memory that nobody
+  wipes, and from a whole state the input can be computed back. What remains: words of
+  the output that were copied after the last permutation, and words of the input after
+  `absorb` or `start` with less than a block, are still in registers when the function
+  returns. A signal that comes *during* an operation saves whatever is in them then; no
+  library can prevent that.
 
 ## Speed
 
@@ -95,16 +129,16 @@ of the first commit:
 
 | | before | Zen 3 (AVX2) | Zen 5 (AVX-512) |
 |---|---:|---:|---:|
-| SHA3-512 of 33 bytes | 6,566 | 5,014 | 3,389 |
-| SHA3-256 of 1184 bytes | 57,717 | 42,041 | 27,836 |
-| SHAKE256 of 32 and 1088 bytes | 57,882 | 42,145 | 27,940 |
-| ML-KEM matrix, 3 entries (504 bytes each) | 60,148 | 19,239 | 11,534 |
-| ML-KEM matrix, 4 entries | 79,738 | 19,089 | 11,328 |
-| ML-KEM matrix, 8 entries | 159,360 | 37,621 | 12,845 |
-| ML-KEM noise, 4 polynomials | 26,424 | 6,837 | 4,177 |
-| ML-KEM noise, 7 polynomials | 47,168 | 13,367 | 5,174 |
-| ML-DSA mask, 5 polynomials (640 bytes) | 165,494 | 54,487 | 20,308 |
-| ML-DSA mask, 8 polynomials | 263,647 | 61,546 | 20,355 |
+| SHA3-512 of 33 bytes | 6,566 | 5,061 | 3,452 |
+| SHA3-256 of 1184 bytes | 57,717 | 42,080 | 28,081 |
+| SHAKE256 of 32 and 1088 bytes | 57,882 | 42,137 | 28,139 |
+| ML-KEM matrix, 3 entries (504 bytes each) | 60,148 | 19,703 | 11,957 |
+| ML-KEM matrix, 4 entries | 79,738 | 19,592 | 11,792 |
+| ML-KEM matrix, 8 entries | 159,360 | 38,418 | 13,527 |
+| ML-KEM noise, 4 polynomials | 26,424 | 7,250 | 4,519 |
+| ML-KEM noise, 7 polynomials | 47,168 | 13,835 | 5,545 |
+| ML-DSA mask, 5 polynomials (640 bytes) | 165,494 | 55,138 | 20,826 |
+| ML-DSA mask, 8 polynomials | 263,647 | 62,257 | 20,931 |
 
 Instructions in the loop of two rounds, read in the compiled code: scalar 494,
 scalar BMI 354, AVX2 ×4 about 440, AVX-512 230 (×2, ×4 and ×8 alike) on x86-64;
@@ -157,12 +191,22 @@ kernel is about level with libcrux's, which is ahead by up to 14% in some rows
 (load averages of 50 to 110); the same code varied by up to 40% between runs on
 Zen 3. They were taken before the parity was carried, see above.
 
+The tables for OpenSSL, sha3 and libcrux are also from before more of the stack was
+wiped and the kernels cleared the registers. Against the version before, in one job,
+the best of six runs of each in turn, that costs single inputs 1 to 3% on Zen 3 and
+nothing that can be seen on Zen 5, and batches up to 7% on Zen 3 and up to 10% on
+Zen 5: most for the noise of ML-KEM, which is one permutation (on Zen 3 657 instead
+of 613 ns for 4 polynomials, on Zen 5 440 instead of 411 for 8). The spread between
+runs is about as large.
+
 ## Checks
 
 - NIST CAVP and ACVP vectors, see `tests/vectors.rs` and `tests/data/SOURCES.md`.
 - Every kernel, for each number of states it may be given and at every place
   among other states, against FIPS 202 as written (`permutation::reference`); every
-  set of kernels for 1 to 25 states; batches against single inputs.
+  set of kernels for 1 to 25 states; batches against single inputs, also after other
+  inputs and with output taken from the middle of a word.
+- That the best kernels a processor has are the ones that are used.
 - The same outputs as OpenSSL 4.1 (701 messages, 0 to 700 bytes, all four
   functions, 333 bytes of SHAKE output), RustCrypto sha3 0.10.9 and libcrux-sha3
   0.0.13, portable and four-way (2,844 comparisons), on Zen 3 and on Zen 5.

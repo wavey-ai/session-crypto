@@ -47,8 +47,10 @@
 //! # Secrets
 //!
 //! No branch, index or other instruction whose time could differ depends on what
-//! is hashed; the lengths are public. States are wiped when dropped, and the stack
-//! below an operation that permutes when it is done.
+//! is hashed; the lengths are public. States are wiped when dropped, and what an
+//! operation needed of the stack when it is done. That does not include what a caller
+//! does with [`State::words`], and words of the last input or output that was copied
+//! stay in registers: see the README.
 
 mod batch;
 mod kernels;
