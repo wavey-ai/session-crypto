@@ -158,7 +158,11 @@ without forgeries (6 to 188 fewer).
 
 The portable kernel against RustCrypto `aes-gcm` 0.11 with its portable code (`--cfg
 aes_backend="soft" --cfg polyval_backend="soft"`), in place, built in a throw-away
-folder on the build machine; it is not a dependency of anything here:
+folder on the build machine; it is not a dependency of anything here. **Measured
+at e91f511**, before the `bitsliced-*` kernels: `portable` has since become a little
+cheaper on x86-64 (sealing 1316 bytes 82092 instead of 84948 in the table further
+down, and a new key with a 48-byte seal 21207 instead of 30067), and was not counted
+again for the other columns:
 
 | RustCrypto → `portable` | x86-64 | x86 (32 bits) | AArch64 | ARMv7 |
 |---|---|---|---|---|
@@ -180,13 +184,67 @@ without vector registers the most when there is little to do. **Setting up a key
 costs more on all four.**
 
 Where RustCrypto finds AES-NI by itself, this crate's fast kernels need fewer
-instructions on x86-64, but for a key set-up (481 there, 1494 to 1936 here) and for
+instructions on x86-64, but for a key set-up (481 there, 1494 to 1936 here at
+e91f511; since then about 600 fewer for each kernel, see below) and for
 long refused messages with the kernels without VPCLMULQDQ (`aesni-avx` and `aesni` at
 1316 bytes: 3513 there, 4943 and 5458 here; `vaes-avx2` at 64 KiB). The fast kernels
 decrypt those, and overwrite the plaintext before the call returns; RustCrypto
 verifies first. On 32-bit x86 `aesni-avx` needs fewer for packets
 (1316 bytes: 7388 there, 6790 here) and more for long messages (64 KiB: 266397
 there, 337453 here) and refused ones (4791 there, 9675 here).
+
+### Without AES instructions, and a new key
+
+Cycles per call on a dedicated Linode with AMD Zen 5 (8 CPUs), 25 December 2026:
+medians of 10 rounds, the rounds interleaved, each from fresh copies of the
+programs in four code layouts. The ranges of the medians lay within 2 % of them in
+most cells and within 9 % in all but one (RustCrypto's new key, 9018 to 12546).
+The kernels are forced by name; the build is the release profile for any x86-64
+(`portable` at e91f511 as well); 24 bytes of associated data, from one buffer into
+another (in place, for every kernel here, within 1.5 % of that). Blood is `std.crypto` of blood-std
+559b4d3, built as the three-way benchmark of that day builds it for a processor
+without AES instructions: for x86-64-v3, so with AVX2, and without AES and
+carry-less products. RustCrypto is `aes-gcm` 0.11.1 with its software backends.
+
+| seal, bytes | RustCrypto | Blood | `bitsliced-avx2-pclmulqdq` | `bitsliced-avx2` | `bitsliced-ssse3-pclmulqdq` | `bitsliced-ssse3` | `portable` | `portable` at e91f511 |
+|---|---|---|---|---|---|---|---|---|
+| 48 | 6319 | 2529 | 1594 | 1899 | 1592 | 1999 | 2098 | 2150 |
+| 188 | 11013 | 4154 | 1797 | 2370 | 3000 | 4021 | 4265 | 4347 |
+| 512 | 15474 | 7226 | 4589 | 5939 | 7001 | 9276 | 9888 | 10153 |
+| 1316 | 39375 | 13797 | 9219 | 12288 | 15253 | 20625 | 21963 | 22574 |
+| 1448 | 42691 | 14211 | 9350 | 12617 | 16595 | 22543 | 23943 | 24583 |
+| open, 1316 | 39388 | 13813 | 9082 | 12163 | 15021 | 20512 | 21724 | 22924 |
+| new key and seal, 48 | 9030 | 5210 | 4259 | 5004 | 4282 | 5499 | 5698 | 8321 |
+| instructions, seal 1316 | 190781 | 39796 | 24788 | 37241 | 45655 | 76251 | 82092 | 84948 |
+
+Open costs no more than seal with each of these kernels at every size measured
+(48, 188, 512, 1316 and 1448 bytes). What Blood is compared with is `bitsliced-avx2`, which uses no
+carry-less product either: 0.56 to 0.89 of Blood's cycles for seal and open, 0.96 for
+a new key and a seal (4941 to 5236 against 5184 to 5259: the closest margin here).
+Blood as it is built needs AVX2; on a processor without it, where the SSSE3
+kernels and `portable` run, Blood was not built and not measured. No ARM board and
+no processor with SSSE3 but without AVX2 was measured: on AArch64 `portable` is
+the kernel without AES instructions (NEON), and only its instructions under QEMU
+were counted in earlier commits.
+
+With AES instructions, built for this processor (`-C target-cpu=native`), a new key
+and a 48-byte seal:
+
+| | RustCrypto | e91f511 | this commit |
+|---|---|---|---|
+| `vaes-vpclmulqdq-avx512` | 510 | 1054 | 588 |
+| `vaes-vpclmulqdq-avx2` | | 1033 | 600 |
+| `vaes-avx2` | | 969 | 515 |
+| `aesni-avx` | | 961 | 506 |
+| `aesni` | | 961 | 507 |
+
+The round keys come from `AESKEYGENASSIST` (as in Gueron's white paper on AES-NI)
+instead of the S-box circuit, and only what a kernel's setup can have put on the
+stack is overwritten (1 KiB, not 16 KiB). The two `vaes-vpclmulqdq` kernels compute
+16 powers of the hash key, the AVX-512 one four more, where the others compute 8;
+that is the most likely cause of what remains (not measured apart). Sealing and opening cost the same as at
+e91f511 with every kernel with AES instructions, at 48, 188, 512, 1316 and 1448
+bytes (one instruction fewer, cycles within the ranges).
 
 ## What was checked
 
