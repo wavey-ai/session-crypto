@@ -4,10 +4,16 @@
 //! * [`rsp`]: the files of NIST's CAVP, and others with lines `name = value`.
 //! * [`hex`] and [`unhex`].
 //! * [`residue`]: what a call leaves on the stack that was made from a secret.
+//! * [`registers`]: the same for the registers.
 //!
 //! All of it panics if something is not as it should be, and says where.
 
 pub mod json;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+pub mod registers;
 pub mod residue;
 pub mod rsp;
 #[cfg(all(

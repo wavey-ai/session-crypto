@@ -125,7 +125,9 @@ pub fn wipe_stack<const N: usize>() {
 /// bytes from there down: see [`wipe_stack`].
 ///
 /// What `f` returns, and what it captures by value, goes over the caller's frame:
-/// let it write secrets through a reference.
+/// let it write secrets through a reference. The same goes for a `bool` or a short number
+/// that was calculated from a secret, even if it is public itself: in a register, it may
+/// come with whatever is in the bits above it.
 #[inline(always)]
 pub fn with_clean_stack<const N: usize, R>(f: impl FnOnce() -> R) -> R {
     #[inline(never)]
