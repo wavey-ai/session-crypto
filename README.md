@@ -9,15 +9,16 @@ anything that matters until somebody has.
 | Crate | What | State |
 |---|---|---|
 | [secret-bytes](secret-bytes) | constant-time comparison and selection, wiping, random bytes | done |
-| [keccak-simd](keccak-simd) | SHA3-256, SHA3-512, SHAKE128, SHAKE256 (FIPS 202) | scalar; interface final |
-| [ml-kem-simd](ml-kem-simd) | ML-KEM (FIPS 203) | placeholder |
-| [x25519-simd](x25519-simd) | X25519 (RFC 7748) | placeholder |
-| [aes-gcm-simd](aes-gcm-simd) | AES-GCM (FIPS 197, SP 800-38D) | placeholder |
-| [ml-dsa-simd](ml-dsa-simd) | ML-DSA (FIPS 204) | placeholder |
-| [slh-dsa-simd](slh-dsa-simd) | SLH-DSA (FIPS 205) | placeholder |
+| [keccak-simd](keccak-simd) | SHA3-256, SHA3-512, SHAKE128, SHAKE256 (FIPS 202) | scalar; faster kernels in review |
+| [ml-kem-simd](ml-kem-simd) | ML-KEM-768 (FIPS 203) | in review, not here yet |
+| [x25519-simd](x25519-simd) | X25519 (RFC 7748) | done |
+| [aes-gcm-simd](aes-gcm-simd) | AES-GCM (FIPS 197, SP 800-38D) | in review, not here yet |
+| [ml-dsa-simd](ml-dsa-simd) | ML-DSA-65 (FIPS 204) | done |
+| [slh-dsa-simd](slh-dsa-simd) | SLH-DSA-SHA2-128s (FIPS 205) | done |
 | [test-support](test-support) | vector files, what is left on the stack; for tests only | done |
 
-The names are working names. Nothing here is published.
+"Done" means written, tested against the official vectors, and reviewed by us; not
+audited. The names are working names. Nothing here is on crates.io.
 
 ## Rules
 
