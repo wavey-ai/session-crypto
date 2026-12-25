@@ -39,6 +39,7 @@ use crate::permutation::{PI, RHO, ROUND_CONSTANTS};
 ///
 /// The rotations and which lane goes where come from [`RHO`] and [`PI`], which
 /// are computed from the standard's definitions.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! round {
     ($a:ident -> $e:ident, $rc:expr) => {{
         let a = &$a;
@@ -170,6 +171,7 @@ macro_rules! moved {
 
 /// The 24 rounds on `$a`, an array of 25 lanes, with `$splat` to put a round
 /// constant into every lane.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! rounds {
     ($a:ident, $splat:expr) => {{
         let mut e = $a;
@@ -218,6 +220,7 @@ macro_rules! each_lane {
 
 /// A kernel's function: loads lanes `j..j + USED` of each word into a vector
 /// with `W` lanes, permutes, and writes them back.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! kernel {
     ($w:literal, $splat:expr, $flat:ident, $stride:ident, $j:ident) => {{
         let mut a: [V; 25] = each_lane!(|i| cast(lanes::<$w, USED>($flat, $stride, i, $j)));
@@ -241,14 +244,15 @@ mod arm;
 /// # Safety
 ///
 /// As said.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe trait AnyBits: Copy {}
 
 // SAFETY: integers, and arrays of integers.
-unsafe impl AnyBits for u64 {}
-// SAFETY: as above.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe impl<const W: usize> AnyBits for [u64; W] {}
 
 /// The same bits as another type: a vector from lanes, lanes from a vector.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn cast<A: AnyBits, B: AnyBits>(a: A) -> B {
     const { assert!(size_of::<A>() == size_of::<B>()) };
@@ -380,7 +384,8 @@ impl Kernel {
             x86::avx512_x4::permute as avx512_x4, x86::avx512_x8::permute as avx512_x8,
         };
         // SAFETY: for all but the first two, the caller vouches for the
-        // instructions.
+        // instructions. (Where there are only those two, nothing is unsafe.)
+        #[allow(unused_unsafe)]
         unsafe {
             match self {
                 Self::Scalar => with!(x1, 1),
