@@ -1,10 +1,11 @@
 //! KECCAK-p\[1600, 24\] (FIPS 202, 3.2 to 3.4) on `N` states at once.
 
+#[cfg(test)]
 use core::array::from_fn;
 use secret_bytes::{wipe, with_clean_stack, Secret};
 
 /// The rotation offsets of rho, by lane `x + 5y` (Algorithm 2).
-const RHO: [u32; 25] = {
+pub(crate) const RHO: [u32; 25] = {
     let mut offsets = [0; 25];
     let (mut x, mut y, mut t) = (1, 0, 0);
     while t < 24 {
@@ -15,8 +16,60 @@ const RHO: [u32; 25] = {
     offsets
 };
 
+/// Which lane pi moves to lane `x + 5y`: lane `(x + 3y) mod 5, x` (Algorithm 3).
+pub(crate) const PI: [usize; 25] = {
+    let mut from = [0; 25];
+    let mut i = 0;
+    while i < 25 {
+        let (x, y) = (i % 5, i / 5);
+        from[i] = (x + 3 * y) % 5 + 5 * x;
+        i += 1;
+    }
+    from
+};
+
+/// How much of the stack is wiped after permutations of several states, or of one,
+/// and after bytes were only copied into states or out of them.
+///
+/// Twenty-five words do not fit in the registers of every kernel, and what the
+/// compiler keeps on the stack instead is as good as the state: any of it can be
+/// computed back. The deepest kernel, for eight states with AVX-512, has a frame of
+/// about 1.2 kB, and of 1.8 kB without LTO; above it is that of the function which
+/// copies the bytes. That one must not grow with the number of states, which can be
+/// any: what is as large as that, arrays of slices as well, stays with the caller,
+/// and only references to it go into [`permuting`] and [`copying`].
+///
+/// That it is enough is for `tests/residue.rs` to say.
+const STACK: usize = 4096;
+const STACK_OF_ONE: usize = 2048;
+const STACK_OF_COPYING: usize = 1024;
+const STACK_OF_COPYING_ONE: usize = 256;
+
+/// Runs `f`, an operation with permutations of `N` states, all of it below the
+/// caller's frame, and wipes what it needed of the stack: once, not after each
+/// permutation.
+#[inline(always)]
+pub(crate) fn permuting<const N: usize, R>(f: impl FnOnce() -> R) -> R {
+    if N == 1 {
+        with_clean_stack::<STACK_OF_ONE, _>(f)
+    } else {
+        with_clean_stack::<STACK, _>(f)
+    }
+}
+
+/// The same for an operation that only copies bytes into `N` states or out of them:
+/// where registers run short, some of those bytes go over the stack too.
+#[inline(always)]
+pub(crate) fn copying<const N: usize, R>(f: impl FnOnce() -> R) -> R {
+    if N == 1 {
+        with_clean_stack::<STACK_OF_COPYING_ONE, _>(f)
+    } else {
+        with_clean_stack::<STACK_OF_COPYING, _>(f)
+    }
+}
+
 /// The round constants of iota (Algorithms 5 and 6).
-const ROUND_CONSTANTS: [u64; 24] = {
+pub(crate) const ROUND_CONSTANTS: [u64; 24] = {
     let mut constants = [0; 24];
     // The shift register, `R[0]` in the lowest bit. `rc(0)` is `R[0]`, and each
     // step gives the next: R = 0 || R, and R[8] is added to R[0], R[4], R[5], R[6].
@@ -45,6 +98,14 @@ const ROUND_CONSTANTS: [u64; 24] = {
 /// With it, streams of different functions can share a permutation: SHAKE128 and
 /// SHAKE256 differ only in their rate, for [`State::xor_last`] and for how much
 /// of the state may be read. Wiped when dropped.
+///
+/// # What is left on the stack
+///
+/// Nothing, by the functions that permute and that copy bytes: each wipes what it
+/// needed. What a caller does with [`words`](Self::words) and
+/// [`words_mut`](Self::words_mut) is compiled into the caller, and where that runs out
+/// of registers, words of the states stay in its frame. If they are secret, do that
+/// inside `secret_bytes::with_clean_stack`, with the `State` itself outside.
 #[repr(C, align(64))]
 pub struct State<const N: usize> {
     words: Secret<[[u64; N]; 25]>,
@@ -80,14 +141,15 @@ impl<const N: usize> State<N> {
         wipe(&mut *self.words);
     }
 
-    /// The states, word by word.
+    /// The states, word by word. See [above](Self#what-is-left-on-the-stack) for what
+    /// using them can leave on the stack.
     #[inline(always)]
     #[must_use]
     pub fn words(&self) -> &[[u64; N]; 25] {
         &self.words
     }
 
-    /// The states, word by word.
+    /// The states, word by word, as [`words`](Self::words).
     #[inline(always)]
     #[must_use]
     pub fn words_mut(&mut self) -> &mut [[u64; N]; 25] {
@@ -97,12 +159,13 @@ impl<const N: usize> State<N> {
     /// The 24 rounds, on every state.
     #[inline]
     pub fn permute(&mut self) {
-        // Twenty-five words do not fit in the registers, and what the compiler
-        // keeps on the stack instead is as good as the state: any of it can be
-        // computed back. On x86-64 that is about 700 bytes at present; how much it
-        // may be is for `tests/residue.rs` to say.
-        let words = &mut self.words;
-        with_clean_stack::<1024, _>(|| permute(words));
+        permuting::<N, _>(|| self.permute_here());
+    }
+
+    /// The same, without wiping the stack afterwards: for use inside [`permuting`].
+    #[inline]
+    pub(crate) fn permute_here(&mut self) {
+        permute(&mut self.words);
     }
 
     /// Adds `bytes` to state `j` from byte `at` on.
@@ -112,6 +175,14 @@ impl<const N: usize> State<N> {
     /// If there is no such state, or if it does not have so many bytes.
     #[inline]
     pub fn xor(&mut self, j: usize, at: usize, bytes: &[u8]) {
+        assert!(j < N && at <= 200 && bytes.len() <= 200 - at);
+        copying::<1, _>(|| self.xor_here(j, at, bytes));
+    }
+
+    /// The same, without wiping the stack afterwards: for use inside [`permuting`] or
+    /// [`copying`].
+    #[inline]
+    pub(crate) fn xor_here(&mut self, j: usize, at: usize, bytes: &[u8]) {
         assert!(j < N && at <= 200 && bytes.len() <= 200 - at);
         let (mut i, shift) = (at / 8, at % 8 * 8);
         let first = if shift == 0 {
@@ -142,9 +213,12 @@ impl<const N: usize> State<N> {
     /// If there is no such state, or if the block is not shorter than `RATE`.
     #[inline]
     pub fn xor_last<const RATE: usize>(&mut self, j: usize, block: &[u8], domain: u8) {
-        assert!(block.len() < RATE);
-        self.xor(j, 0, block);
-        self.pad::<RATE>(j, block.len(), domain);
+        const { assert!(RATE % 8 == 0 && RATE < 200) };
+        assert!(j < N && block.len() < RATE);
+        copying::<1, _>(|| {
+            self.xor_here(j, 0, block);
+            self.pad::<RATE>(j, block.len(), domain);
+        });
     }
 
     /// The padding after `len` bytes in the last block.
@@ -162,6 +236,13 @@ impl<const N: usize> State<N> {
     /// If there is no such state, or if it does not have so many bytes.
     #[inline]
     pub fn read(&self, j: usize, at: usize, out: &mut [u8]) {
+        assert!(j < N && at <= 200 && out.len() <= 200 - at);
+        copying::<1, _>(|| self.read_here(j, at, out));
+    }
+
+    /// The same, for use inside [`permuting`] or [`copying`].
+    #[inline]
+    pub(crate) fn read_here(&self, j: usize, at: usize, out: &mut [u8]) {
         assert!(j < N && at <= 200 && out.len() <= 200 - at);
         let (mut i, shift) = (at / 8, at % 8 * 8);
         let first = if shift == 0 {
@@ -200,76 +281,46 @@ fn word_to_part(mut word: u64, bytes: &mut [u8]) {
     }
 }
 
-/// Permutes every state. This is where kernels for vector registers go: share the
-/// `N` states out among them, and give what is left to [`permute_one`].
+/// Permutes every state, with the kernels of `crate::kernels`.
+#[inline]
 fn permute<const N: usize>(words: &mut [[u64; N]; 25]) {
-    if N == 1 {
-        let words = words.as_flattened_mut().try_into();
-        permute_one(words.expect("25 words"));
-    } else {
-        let mut one = Secret::<[u64; 25]>::zeroed();
-        for j in 0..N {
-            for (one, all) in one.iter_mut().zip(words.iter()) {
-                *one = all[j];
-            }
-            permute_one(&mut one);
-            for (one, all) in one.iter().zip(words.iter_mut()) {
-                all[j] = *one;
-            }
-        }
+    crate::kernels::permute(words.as_flattened_mut(), N);
+}
+
+/// FIPS 202 as it is written, one state at a time: what the kernels are tested
+/// against.
+#[cfg(test)]
+pub(crate) mod reference {
+    use super::{from_fn, RHO, ROUND_CONSTANTS};
+
+    /// Lane `x`, `y` after theta, rho and pi: rotated lane `(x + 3y, x)`.
+    fn moved(a: &[u64; 25], theta: &[u64; 5], x: usize, y: usize) -> u64 {
+        let from = (x + 3 * y) % 5;
+        (a[from + 5 * x] ^ theta[from]).rotate_left(RHO[from + 5 * x])
     }
-}
 
-/// Lane `x`, `y` after theta, rho and pi: rotated lane `(x + 3y, x)`.
-#[inline(always)]
-fn moved<const X: usize, const Y: usize>(a: &[u64; 25], theta: &[u64; 5]) -> u64 {
-    let from = const { (X + 3 * Y) % 5 };
-    (a[const { (X + 3 * Y) % 5 + 5 * X }] ^ theta[from])
-        .rotate_left(const { RHO[(X + 3 * Y) % 5 + 5 * X] })
-}
+    fn round(a: &mut [u64; 25], iota: u64) {
+        let parity: [u64; 5] = from_fn(|x| a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]);
+        let theta: [u64; 5] = from_fn(|x| parity[(x + 4) % 5] ^ parity[(x + 1) % 5].rotate_left(1));
+        let b: [u64; 25] = from_fn(|i| moved(a, &theta, i % 5, i / 5));
+        for (i, a) in a.iter_mut().enumerate() {
+            let (x, y) = (i % 5, i / 5);
+            *a = b[i] ^ (!b[(x + 1) % 5 + 5 * y] & b[(x + 2) % 5 + 5 * y]);
+        }
+        a[0] ^= iota;
+    }
 
-/// Row `y` after chi.
-#[inline(always)]
-fn row<const Y: usize>(a: &[u64; 25], theta: &[u64; 5], iota: u64, to: &mut [u64; 25]) {
-    let b = [
-        moved::<0, Y>(a, theta),
-        moved::<1, Y>(a, theta),
-        moved::<2, Y>(a, theta),
-        moved::<3, Y>(a, theta),
-        moved::<4, Y>(a, theta),
-    ];
-    to[5 * Y] = b[0] ^ (!b[1] & b[2]) ^ iota;
-    to[5 * Y + 1] = b[1] ^ (!b[2] & b[3]);
-    to[5 * Y + 2] = b[2] ^ (!b[3] & b[4]);
-    to[5 * Y + 3] = b[3] ^ (!b[4] & b[0]);
-    to[5 * Y + 4] = b[4] ^ (!b[0] & b[1]);
-}
-
-/// One round, from `a` to `to`.
-#[inline(always)]
-fn round(a: &[u64; 25], iota: u64, to: &mut [u64; 25]) {
-    let parity: [u64; 5] = from_fn(|x| a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]);
-    let theta = from_fn(|x| parity[(x + 4) % 5] ^ parity[(x + 1) % 5].rotate_left(1));
-    row::<0>(a, &theta, iota, to);
-    row::<1>(a, &theta, 0, to);
-    row::<2>(a, &theta, 0, to);
-    row::<3>(a, &theta, 0, to);
-    row::<4>(a, &theta, 0, to);
-}
-
-/// The 24 rounds on one state, without vector registers.
-#[inline(never)]
-fn permute_one(a: &mut [u64; 25]) {
-    let mut b = Secret::<[u64; 25]>::zeroed();
-    for [odd, even] in ROUND_CONSTANTS.as_chunks::<2>().0 {
-        round(a, *odd, &mut b);
-        round(&b, *even, a);
+    pub(crate) fn permute(a: &mut [u64; 25]) {
+        for rc in ROUND_CONSTANTS {
+            round(a, rc);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::{Kernel, Set};
 
     /// Tables 2 of FIPS 202 (modulo 64), and the first and last round constants as
     /// they are commonly listed.
@@ -314,6 +365,86 @@ mod tests {
                     .iter()
                     .zip(all.words())
                     .all(|(s, a)| s[0] == a[j]));
+            }
+        }
+    }
+
+    /// The lanes after pi are those of Algorithm 3, and each is moved once.
+    #[test]
+    fn pi() {
+        let mut seen = [false; 25];
+        for x in 0..5 {
+            for y in 0..5 {
+                let from = PI[x + 5 * y];
+                assert_eq!(from, (x + 3 * y) % 5 + 5 * x);
+                seen[from] = true;
+            }
+        }
+        assert!(seen.iter().all(|s| *s));
+    }
+
+    /// Words that look random, for `n` states.
+    fn random(n: usize, seed: u64) -> Vec<u64> {
+        let mut x = seed;
+        (0..25 * n)
+            .map(|_| {
+                x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29) ^ 0x55;
+                x
+            })
+            .collect()
+    }
+
+    /// State `j` of `n` in `flat`, permuted by the reference.
+    fn by_reference(flat: &[u64], n: usize, j: usize) -> [u64; 25] {
+        let mut one = from_fn(|i| flat[i * n + j]);
+        reference::permute(&mut one);
+        one
+    }
+
+    /// Each kernel, with each number of states it may be given, at every place
+    /// among others, which it must leave as they are.
+    #[test]
+    fn every_kernel_like_the_reference() {
+        let mut kernels: Vec<Kernel> = Set::available().iter().flat_map(|s| s.kernels()).collect();
+        kernels.sort_by_key(|k| format!("{k:?}"));
+        kernels.dedup();
+        println!("kernels here: {kernels:?}");
+        for kernel in kernels {
+            for used in crate::kernels::fills(kernel) {
+                for n in [used, used + 1, used + 3, 2 * used + 1] {
+                    for j in 0..=n - used {
+                        for seed in 0..3 {
+                            let mut flat = random(n, seed + 100 * j as u64);
+                            let before = flat.clone();
+                            crate::kernels::run(kernel, used, &mut flat, n, j);
+                            for k in 0..n {
+                                let expected = if (j..j + used).contains(&k) {
+                                    by_reference(&before, n, k)
+                                } else {
+                                    from_fn(|i| before[i * n + k])
+                                };
+                                let got: [u64; 25] = from_fn(|i| flat[i * n + k]);
+                                assert_eq!(got, expected, "{kernel:?} {used}, {n} at {j}: {k}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each set of kernels, on any number of states.
+    #[test]
+    fn every_set_like_the_reference() {
+        for set in Set::available() {
+            for n in 1..=25 {
+                let mut flat = random(n, n as u64);
+                let before = flat.clone();
+                crate::kernels::permute_with(set, &mut flat, n);
+                for k in 0..n {
+                    let got: [u64; 25] = from_fn(|i| flat[i * n + k]);
+                    assert_eq!(got, by_reference(&before, n, k), "{set:?}, {n}: {k}");
+                }
             }
         }
     }

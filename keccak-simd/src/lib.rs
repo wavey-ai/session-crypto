@@ -38,12 +38,22 @@
 //! [`State`] is the permutation by itself, for who wants to mix functions in one
 //! batch.
 //!
+//! # Kernels
+//!
+//! The permutation has kernels for general registers, AVX2 (4 states), AVX-512
+//! (8, 4 and 2) and the SHA-3 instructions of AArch64 (2); which ones the
+//! processor has is found out once, at run time. See the README.
+//!
 //! # Secrets
 //!
 //! No branch, index or other instruction whose time could differ depends on what
-//! is hashed; the lengths are public. States are wiped when dropped.
+//! is hashed; the lengths are public. States are wiped when dropped, and what an
+//! operation needed of the stack when it is done. That does not include what a caller
+//! does with [`State::words`], and words of the last input or output that was copied
+//! stay in registers: see the README.
 
 mod batch;
+mod kernels;
 mod permutation;
 mod sponge;
 
