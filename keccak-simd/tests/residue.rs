@@ -128,7 +128,9 @@ impl Report {
         allowed: impl Fn(&Left) -> bool,
         mut call: impl FnMut(&Secret),
     ) {
-        let same = left_behind([secrets()[0]; 2], &mut call);
+        // By way of a pointer, so that it is the same code both times, with the same frames.
+        let call: &mut dyn FnMut(&Secret) = &mut call;
+        let same = left_behind([secrets()[0]; 2], &mut *call);
         let is_address = |l: &Left| {
             let [a, b] = l.bytes.map(u64::from_le_bytes);
             (a ^ b) >> 47 == 0
