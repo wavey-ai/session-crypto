@@ -48,8 +48,8 @@ pub(crate) trait Plan {
     fn done(&mut self, job: Job, bytes: &[u8; BLOCK]);
 }
 
-/// Lane `l` becomes the state that has absorbed the message of a job, which is
-/// one block with its padding.
+/// Lane `l`, which is all zeroes, absorbs the message of a job: one block with its
+/// padding.
 #[inline(always)]
 fn start<const W: usize>(state: &mut State<W>, l: usize, job: Job, seed: &[u8]) {
     let (last, rate) = match job {
@@ -58,28 +58,12 @@ fn start<const W: usize>(state: &mut State<W>, l: usize, job: Job, seed: &[u8]) 
         Job::Derive => (u64::from(SHA3), SHA3_512_RATE),
     };
     let words = state.words_mut();
-    for w in words.iter_mut() {
-        w[l] = 0;
-    }
     let seed = seed.as_chunks::<8>().0;
     for (w, s) in words.iter_mut().zip(seed) {
         w[l] = u64::from_le_bytes(*s);
     }
     words[seed.len()][l] = last;
     words[rate / 8 - 1][l] ^= 1 << 63;
-}
-
-/// The first `len` bytes of lane `l`.
-#[inline(always)]
-fn read<const W: usize>(state: &State<W>, l: usize, len: usize, to: &mut [u8; BLOCK]) {
-    for (to, w) in to[..len]
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .zip(state.words())
-    {
-        *to = w[l].to_le_bytes();
-    }
 }
 
 /// Adds a block of the long hash to lane `l`.
@@ -116,14 +100,15 @@ pub(crate) fn run<B: Backend, P: Plan, const W: usize>(
     digest: &mut [u8; 32],
 ) {
     let mut state = State::<W>::new();
+    let mut bytes = Secret::<[[u8; BLOCK]; W]>::zeroed();
     // The jobs under way, with how many coefficients of an entry there are.
     let mut lanes = [None::<(Job, usize)>; W];
-    let mut queue = queue.iter().copied().peekable();
-    let mut bytes = Secret::<[u8; BLOCK]>::zeroed();
+    let mut queue = queue.iter();
     // The long hash is in lane `home` of `state`, or in `alone`.
     let mut alone = State::<1>::new();
     let mut home = None;
     let mut blocks = 0;
+    let mut is_new = true;
     loop {
         let block = if blocks < LONG_BLOCKS {
             plan.block(blocks)
@@ -135,79 +120,85 @@ pub(crate) fn run<B: Backend, P: Plan, const W: usize>(
             Some(_) => home.or_else(|| lanes.iter().position(Option::is_none)),
             None => None,
         };
-        let mut busy = false;
-        let mut jobs = [None; W];
+        if let (Some(l), None) = (home, place) {
+            copy(&state, l, &mut alone, 0);
+            home = None;
+        }
+        let mut is_busy = false;
         for (l, lane) in lanes.iter_mut().enumerate() {
             if lane.is_none() && place != Some(l) {
-                if let Some(job) = queue.next_if(|job| plan.seed(*job).is_some()) {
-                    jobs[l] = Some(job);
-                    *lane = Some((job, 0));
+                let Some(job) = queue.as_slice().first() else {
+                    continue;
+                };
+                let Some(seed) = plan.seed(*job) else {
+                    continue;
+                };
+                if !is_new {
+                    for w in state.words_mut() {
+                        w[l] = 0;
+                    }
                 }
+                start(&mut state, l, *job, seed);
+                *lane = Some((*job, 0));
+                queue.next();
             }
-            busy |= lane.is_some();
+            is_busy |= lane.is_some();
         }
-        if let Some(l) = home {
-            if place.is_none() || !busy {
+        if !is_busy {
+            // The rest of the long hash, by itself.
+            let Some(parts) = block else { break };
+            if let Some(l) = home.take() {
                 copy(&state, l, &mut alone, 0);
-                home = None;
             }
+            absorb(&mut alone, 0, parts, domain);
+            alone.permute();
+            blocks += 1;
+            continue;
         }
-        for (l, job) in jobs.into_iter().enumerate() {
-            if let Some(job) = job {
-                start(&mut state, l, job, plan.seed(job).expect("known"));
+        if let (Some(parts), Some(l)) = (block, place) {
+            if home.is_none() {
+                copy(&alone, 0, &mut state, l);
+                home = place;
             }
-        }
-        match (block, place) {
-            (Some(parts), _) if !busy => {
-                absorb(&mut alone, 0, parts, domain);
-                alone.permute();
-                blocks += 1;
-                continue;
-            }
-            (Some(parts), Some(l)) => {
-                if home.is_none() {
-                    copy(&alone, 0, &mut state, l);
-                    home = place;
-                }
-                absorb(&mut state, l, parts, domain);
-                blocks += 1;
-            }
-            _ if !busy => break,
-            _ => {}
+            absorb(&mut state, l, parts, domain);
+            blocks += 1;
         }
         state.permute();
-        for (l, lane) in lanes.iter_mut().enumerate() {
+        is_new = false;
+        b.separate(state.words(), &mut bytes);
+        for (lane, bytes) in lanes.iter_mut().zip(bytes.iter()) {
             let Some((job, count)) = lane else { continue };
             if let Job::Entry(i, j) = *job {
-                read(&state, l, SHAKE128_RATE, &mut bytes);
-                *count = b.sample(&bytes, plan.entry(i, j), *count);
+                *count = b.sample(bytes, plan.entry(i, j), *count);
                 if *count < 256 {
                     continue;
                 }
-            } else {
-                read(&state, l, SHAKE256_RATE, &mut bytes);
             }
-            plan.done(*job, &bytes);
+            plan.done(*job, bytes);
             *lane = None;
         }
     }
-    debug_assert!(blocks == LONG_BLOCKS && queue.peek().is_none());
+    debug_assert!(blocks == LONG_BLOCKS && queue.as_slice().is_empty());
     for (to, w) in digest.as_chunks_mut::<8>().0.iter_mut().zip(alone.words()) {
         *to = w[0].to_le_bytes();
     }
 }
 
 /// The outputs of `PRF_2(seed, n)` for `n` from 0 to 6, one after the other.
-pub(crate) fn noise<const W: usize>(seed: &[u8; 32], mut each: impl FnMut(usize, &[u8; BLOCK])) {
+pub(crate) fn noise<B: Backend, const W: usize>(
+    b: B,
+    seed: &[u8; 32],
+    mut each: impl FnMut(usize, &[u8; BLOCK]),
+) {
     const { assert!(W >= 7) };
     let mut state = State::<W>::new();
-    let mut bytes = Secret::<[u8; BLOCK]>::zeroed();
+    let mut bytes = Secret::<[[u8; BLOCK]; W]>::zeroed();
     for n in 0..7 {
         start(&mut state, n, Job::Noise(n), seed);
     }
     state.permute();
-    for n in 0..7 {
-        read(&state, n, SHAKE256_RATE, &mut bytes);
-        each(n, &bytes);
+    b.separate(state.words(), &mut bytes);
+    for (n, bytes) in bytes.iter().take(7).enumerate() {
+        each(n, bytes);
     }
 }

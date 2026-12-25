@@ -1,6 +1,6 @@
 //! Thirty-two coefficients at a time, with AVX-512 as Ice Lake and Zen 4 have it.
 
-use super::{Backend, Compress, Poly, Prepared, Simd, BLOCK};
+use super::{avx2, Backend, Compress, Poly, Prepared, Simd, BLOCK};
 use crate::field::{transposed, Factor, NoiseTable, Zetas, N, Q, Q_INVERSE};
 use crate::kernels;
 use core::arch::x86_64::*;
@@ -224,16 +224,65 @@ fn twelve_bits(x: __m512i) -> __m512i {
     _mm512_and_si512(x, _mm512_set1_epi16(0xFFF))
 }
 
+/// Eight by eight words are transposed at a time.
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn separate<const W: usize>(words: &[[u64; W]; 25], to: &mut [[u8; BLOCK]; W]) {
+    if W != 8 {
+        return avx2::separate(words, to);
+    }
+    for (k, words) in words.as_chunks::<8>().0.iter().enumerate() {
+        // The even or the odd lanes of two rows, the pairs next to each other.
+        let two = |i: usize| {
+            // SAFETY: 64 bytes each, with `W = 8`.
+            let (a, b) = unsafe {
+                (
+                    _mm512_loadu_si512(words[i].as_ptr().cast()),
+                    _mm512_loadu_si512(words[i + 1].as_ptr().cast()),
+                )
+            };
+            [_mm512_unpacklo_epi64(a, b), _mm512_unpackhi_epi64(a, b)]
+        };
+        let (a, b, c, d) = (two(0), two(2), two(4), two(6));
+        for odd in 0..2 {
+            let (first, first_2) = (
+                _mm512_shuffle_i64x2(a[odd], b[odd], 0b10_00_10_00),
+                _mm512_shuffle_i64x2(c[odd], d[odd], 0b10_00_10_00),
+            );
+            let (second, second_2) = (
+                _mm512_shuffle_i64x2(a[odd], b[odd], 0b11_01_11_01),
+                _mm512_shuffle_i64x2(c[odd], d[odd], 0b11_01_11_01),
+            );
+            let lanes = [
+                _mm512_shuffle_i64x2(first, first_2, 0b10_00_10_00),
+                _mm512_shuffle_i64x2(second, second_2, 0b10_00_10_00),
+                _mm512_shuffle_i64x2(first, first_2, 0b11_01_11_01),
+                _mm512_shuffle_i64x2(second, second_2, 0b11_01_11_01),
+            ];
+            for (l, lane) in lanes.into_iter().enumerate() {
+                let to: &mut [u8; 64] = &mut to[2 * l + odd].as_chunks_mut().0[k];
+                // SAFETY: 64 bytes.
+                unsafe { _mm512_storeu_si512(to.as_mut_ptr().cast(), lane) };
+            }
+        }
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,popcnt")]
 fn sample(_: Avx512, block: &[u8; BLOCK], to: &mut Poly, mut count: usize) -> usize {
     let q = _mm512_set1_epi16(Q);
-    for (i, bytes) in block.as_chunks::<48>().0.iter().enumerate() {
+    // The sets first: see `avx2.rs`.
+    let mut kept = [(_mm512_setzero_si512(), 0); 4];
+    for (i, (kept, bytes)) in kept.iter_mut().zip(block.as_chunks::<48>().0).enumerate() {
         // Of the last 48 bytes, 24 are of the block: 16 numbers.
         let candidates = if i == 3 { 0xFFFF } else { u32::MAX };
         let x = twelve_bits(load_bytes(bytes));
-        let keep = _mm512_mask_cmplt_epi16_mask(candidates, x, q);
-        let kept = _mm512_maskz_compress_epi16(keep, x);
-        if let Some(to) = to.0[count..].first_chunk_mut::<32>() {
+        let set = _mm512_mask_cmplt_epi16_mask(candidates, x, q);
+        *kept = (_mm512_maskz_compress_epi16(set, x), set.count_ones());
+    }
+    for (kept, n) in kept {
+        if count <= N - 32 {
+            let to = &mut to.0[count..count + 32];
             // SAFETY: 64 bytes.
             unsafe { _mm512_storeu_si512(to.as_mut_ptr().cast(), kept) };
         } else {
@@ -241,10 +290,7 @@ fn sample(_: Avx512, block: &[u8; BLOCK], to: &mut Poly, mut count: usize) -> us
             // SAFETY: fewer than 32 lanes, as many as there is room for.
             unsafe { _mm512_mask_storeu_epi16(to.as_mut_ptr(), (1 << to.len()) - 1, kept) };
         }
-        count += keep.count_ones() as usize;
-        if count >= N {
-            return N;
-        }
+        count = (count + n as usize).min(N);
     }
     count
 }

@@ -5,15 +5,15 @@ use crate::field::{Factor, NoiseTable, Zetas, N, Q, Q_INVERSE};
 use crate::kernels;
 use core::arch::x86_64::*;
 
-/// The proof that the processor has AVX2: there is no other way to get one than
-/// [`Avx2::detect`].
+/// The proof that the processor has AVX2 and `popcnt`: there is no other way to get
+/// one than [`Avx2::detect`].
 #[derive(Clone, Copy)]
 pub(crate) struct Avx2(());
 
 impl Avx2 {
     #[inline]
     pub(crate) fn detect() -> Option<Self> {
-        is_x86_feature_detected!("avx2").then_some(Self(()))
+        (is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt")).then_some(Self(()))
     }
 }
 
@@ -186,37 +186,119 @@ fn twelve_bits(from: &[u8; 24]) -> __m256i {
     _mm256_and_si256(x, _mm256_set1_epi16(0xFFF))
 }
 
+/// Four by four words are transposed at a time.
+#[inline]
 #[target_feature(enable = "avx2")]
-fn sample(_: Avx2, block: &[u8; BLOCK], to: &mut Poly, mut count: usize) -> usize {
-    let (q, one) = (_mm256_set1_epi16(Q), _mm_set1_epi8(1));
-    for bytes in block[..168].as_chunks::<24>().0 {
-        let x = twelve_bits(bytes);
-        let keep = _mm256_cmpgt_epi16(q, x);
-        let keep = _mm256_movemask_epi8(_mm256_packs_epi16(keep, _mm256_setzero_si256()));
-        for (x, keep) in [
-            (_mm256_castsi256_si128(x), keep & 0xFF),
-            (_mm256_extracti128_si256(x, 1), keep >> 16 & 0xFF),
-        ] {
-            // SAFETY: 8 bytes.
-            let low = unsafe { _mm_loadl_epi64(KEEP[keep as usize].as_ptr().cast()) };
-            let kept = _mm_shuffle_epi8(x, _mm_unpacklo_epi8(low, _mm_add_epi8(low, one)));
-            if let Some(to) = to.0[count..].first_chunk_mut::<8>() {
-                // SAFETY: 16 bytes.
-                unsafe { _mm_storeu_si128(to.as_mut_ptr().cast(), kept) };
-            } else {
-                let mut last = [0i16; 8];
-                // SAFETY: 16 bytes.
-                unsafe { _mm_storeu_si128(last.as_mut_ptr().cast(), kept) };
-                let room = N - count;
-                to.0[count..].copy_from_slice(&last[..room]);
-            }
-            count += keep.count_ones() as usize;
-            if count >= N {
-                return N;
+pub(super) fn separate<const W: usize>(words: &[[u64; W]; 25], to: &mut [[u8; BLOCK]; W]) {
+    if W % 4 != 0 {
+        return super::separate(words, to);
+    }
+    for (l, to) in to.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        for (k, words) in words.as_chunks::<4>().0.iter().enumerate() {
+            let row = |i: usize| {
+                let row: &[u64; 4] = &words[i].as_chunks().0[l];
+                // SAFETY: 32 bytes.
+                unsafe { _mm256_loadu_si256(row.as_ptr().cast()) }
+            };
+            let (a, b, c, d) = (row(0), row(1), row(2), row(3));
+            let (even, odd) = (_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b));
+            let (even_2, odd_2) = (_mm256_unpacklo_epi64(c, d), _mm256_unpackhi_epi64(c, d));
+            let lanes = [
+                _mm256_permute2x128_si256(even, even_2, 0x20),
+                _mm256_permute2x128_si256(odd, odd_2, 0x20),
+                _mm256_permute2x128_si256(even, even_2, 0x31),
+                _mm256_permute2x128_si256(odd, odd_2, 0x31),
+            ];
+            for (to, lane) in to.iter_mut().zip(lanes) {
+                store_32(&mut to.as_chunks_mut().0[k], lane);
             }
         }
     }
-    count
+}
+
+/// Writes the coefficients of `x` that are in `set`, from place `count` on, as many as
+/// there is room for, and returns the new count. What is behind them may change too.
+#[inline]
+#[target_feature(enable = "avx2,popcnt")]
+fn append(to: &mut Poly, count: usize, x: __m128i, set: u8) -> usize {
+    // To the front.
+    // SAFETY: 8 bytes.
+    let low = unsafe { _mm_loadl_epi64(KEEP[usize::from(set)].as_ptr().cast()) };
+    let high = _mm_add_epi8(low, _mm_set1_epi8(1));
+    let x = _mm_shuffle_epi8(x, _mm_unpacklo_epi8(low, high));
+    let to_16 = |to: &mut [i16; 8], x| {
+        // SAFETY: 16 bytes.
+        unsafe { _mm_storeu_si128(to.as_mut_ptr().cast(), x) }
+    };
+    if count <= N - 8 {
+        to_16(to.0[count..count + 8].first_chunk_mut().unwrap(), x);
+    } else {
+        // Behind the last of those that are there already.
+        static SHIFT: [u8; 32] = {
+            let mut places = [0x80; 32];
+            let mut i = 0;
+            while i < 16 {
+                places[16 + i] = i as u8;
+                i += 1;
+            }
+            places
+        };
+        let to: &mut [i16; 8] = to.0.last_chunk_mut().unwrap();
+        let shift = load_16(SHIFT[2 * (N - count)..].first_chunk().unwrap());
+        // SAFETY: 16 bytes.
+        let before = unsafe { _mm_loadu_si128(to.as_ptr().cast()) };
+        to_16(
+            to,
+            _mm_blendv_epi8(_mm_shuffle_epi8(x, shift), before, shift),
+        );
+    }
+    (count + set.count_ones() as usize).min(N)
+}
+
+#[target_feature(enable = "avx2,popcnt")]
+fn sample(_: Avx2, block: &[u8; BLOCK], to: &mut Poly, mut count: usize) -> usize {
+    // The sets are all made before the first of them is used. Where a store goes depends
+    // on the sets before, and a processor may let no load pass a store that it does not
+    // know the place of: then each step of a single loop waits for the one before (Zen 3
+    // took three times as long).
+    let mut x = [_mm256_setzero_si256(); 7];
+    for (x, bytes) in x.iter_mut().zip(block.as_chunks().0) {
+        *x = twelve_bits(bytes);
+    }
+    let sets = |a, b| {
+        let q = _mm256_set1_epi16(Q);
+        let small = _mm256_packs_epi16(_mm256_cmpgt_epi16(q, a), _mm256_cmpgt_epi16(q, b));
+        _mm256_movemask_epi8(small) as u32
+    };
+    let [a, b, c, d, e, f, g] = x;
+    let last = sets(g, g);
+    for ([a, b], sets) in [
+        ([a, b], sets(a, b)),
+        ([c, d], sets(c, d)),
+        ([e, f], sets(e, f)),
+    ] {
+        count = append(to, count, _mm256_castsi256_si128(a), sets as u8);
+        count = append(
+            to,
+            count,
+            _mm256_extracti128_si256(a, 1),
+            (sets >> 16) as u8,
+        );
+        count = append(to, count, _mm256_castsi256_si128(b), (sets >> 8) as u8);
+        count = append(
+            to,
+            count,
+            _mm256_extracti128_si256(b, 1),
+            (sets >> 24) as u8,
+        );
+    }
+    count = append(to, count, _mm256_castsi256_si128(g), last as u8);
+    append(
+        to,
+        count,
+        _mm256_extracti128_si256(g, 1),
+        (last >> 16) as u8,
+    )
 }
 
 #[target_feature(enable = "avx2")]
@@ -403,4 +485,4 @@ fn message(s: Avx2, v: &Poly, w: &Poly, to: &mut [u8; 32]) {
     }
 }
 
-super::backend!(Avx2, ["avx2"], [4, 4, 4, 7]);
+super::backend!(Avx2, ["avx2,popcnt"], [4, 4, 4, 8]);

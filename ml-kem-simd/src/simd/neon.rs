@@ -6,7 +6,8 @@ use crate::field::{Factor, NoiseTable, Zetas, N, Q, Q_INVERSE};
 use crate::kernels;
 use core::arch::aarch64::*;
 
-/// Nothing to prove: the compiler was told that there is NEON.
+/// Nothing to prove: this module is only there if the compiler was told that every
+/// processor that will run the program has NEON.
 #[derive(Clone, Copy)]
 pub(crate) struct Neon;
 
@@ -30,19 +31,22 @@ static KEEP: [[u8; 16]; 256] = {
     table
 };
 
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "neon")]
 fn load_16(from: &[u8; 16]) -> uint8x16_t {
     // SAFETY: 16 bytes.
     unsafe { vld1q_u8(from.as_ptr()) }
 }
 
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "neon")]
 fn store_16(to: &mut [u8; 16], v: uint8x16_t) {
     // SAFETY: 16 bytes.
     unsafe { vst1q_u8(to.as_mut_ptr(), v) }
 }
 
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "neon")]
 fn load_8(from: [i16; 8]) -> int16x8_t {
     // SAFETY: 16 bytes.
     unsafe { vld1q_s16(from.as_ptr()) }
@@ -80,69 +84,109 @@ impl Simd for Neon {
     }
     #[inline(always)]
     fn splat(self, x: i16) -> int16x8_t {
-        vdupq_n_s16(x)
+        // SAFETY: there is NEON.
+        unsafe { vdupq_n_s16(x) }
     }
     #[inline(always)]
     fn add(self, a: int16x8_t, b: int16x8_t) -> int16x8_t {
-        vaddq_s16(a, b)
+        // SAFETY: there is NEON.
+        unsafe { vaddq_s16(a, b) }
     }
     #[inline(always)]
     fn sub(self, a: int16x8_t, b: int16x8_t) -> int16x8_t {
-        vsubq_s16(a, b)
+        // SAFETY: there is NEON.
+        unsafe { vsubq_s16(a, b) }
     }
     #[inline(always)]
     fn mul(self, a: int16x8_t, [w, w_round]: [int16x8_t; 2]) -> int16x8_t {
-        let t = vqrdmulhq_s16(a, w_round);
-        vmlsq_s16(vmulq_s16(a, w), t, vdupq_n_s16(Q))
+        // SAFETY: there is NEON.
+        unsafe {
+            let t = vqrdmulhq_s16(a, w_round);
+            vmlsq_s16(vmulq_s16(a, w), t, vdupq_n_s16(Q))
+        }
     }
     #[inline(always)]
     fn trn<const LEN: usize>(self, a: int16x8_t, b: int16x8_t) -> (int16x8_t, int16x8_t) {
-        match LEN {
-            4 => {
-                let (a, b) = (vreinterpretq_s64_s16(a), vreinterpretq_s64_s16(b));
-                (
-                    vreinterpretq_s16_s64(vtrn1q_s64(a, b)),
-                    vreinterpretq_s16_s64(vtrn2q_s64(a, b)),
-                )
+        // SAFETY: there is NEON.
+        unsafe {
+            match LEN {
+                4 => {
+                    let (a, b) = (vreinterpretq_s64_s16(a), vreinterpretq_s64_s16(b));
+                    (
+                        vreinterpretq_s16_s64(vtrn1q_s64(a, b)),
+                        vreinterpretq_s16_s64(vtrn2q_s64(a, b)),
+                    )
+                }
+                2 => {
+                    let (a, b) = (vreinterpretq_s32_s16(a), vreinterpretq_s32_s16(b));
+                    (
+                        vreinterpretq_s16_s32(vtrn1q_s32(a, b)),
+                        vreinterpretq_s16_s32(vtrn2q_s32(a, b)),
+                    )
+                }
+                _ => unreachable!(),
             }
-            2 => {
-                let (a, b) = (vreinterpretq_s32_s16(a), vreinterpretq_s32_s16(b));
-                (
-                    vreinterpretq_s16_s32(vtrn1q_s32(a, b)),
-                    vreinterpretq_s16_s32(vtrn2q_s32(a, b)),
-                )
-            }
-            _ => unreachable!(),
         }
     }
     #[inline(always)]
     fn swap(self, a: int16x8_t) -> int16x8_t {
-        vrev32q_s16(a)
+        // SAFETY: there is NEON.
+        unsafe { vrev32q_s16(a) }
     }
     #[inline(always)]
     fn dot(self, a: [int16x8_t; 3], twisted: [int16x8_t; 3], swapped: [int16x8_t; 3]) -> int16x8_t {
-        let sum = |b: [int16x8_t; 3]| {
-            let low = vmull_s16(vget_low_s16(a[0]), vget_low_s16(b[0]));
-            let low = vmlal_s16(low, vget_low_s16(a[1]), vget_low_s16(b[1]));
-            let low = vmlal_s16(low, vget_low_s16(a[2]), vget_low_s16(b[2]));
-            let high = vmull_high_s16(a[0], b[0]);
-            let high = vmlal_high_s16(high, a[1], b[1]);
-            let high = vmlal_high_s16(high, a[2], b[2]);
-            vpaddq_s32(low, high)
-        };
-        let (even, odd) = (sum(twisted), sum(swapped));
-        let low = vuzp1q_s16(vreinterpretq_s16_s32(even), vreinterpretq_s16_s32(odd));
-        // Montgomery's reduction: the low halves of `sum` and `t q` are the same.
-        let t = vmulq_s16(low, vdupq_n_s16(Q_INVERSE));
-        let q = vdupq_n_s16(Q);
-        let even = vmlsl_s16(even, vget_low_s16(t), vget_low_s16(q));
-        let odd = vmlsl_high_s16(odd, t, q);
-        vtrn2q_s16(vreinterpretq_s16_s32(even), vreinterpretq_s16_s32(odd))
+        // SAFETY: there is NEON.
+        unsafe {
+            let sum = |b: [int16x8_t; 3]| {
+                let low = vmull_s16(vget_low_s16(a[0]), vget_low_s16(b[0]));
+                let low = vmlal_s16(low, vget_low_s16(a[1]), vget_low_s16(b[1]));
+                let low = vmlal_s16(low, vget_low_s16(a[2]), vget_low_s16(b[2]));
+                let high = vmull_high_s16(a[0], b[0]);
+                let high = vmlal_high_s16(high, a[1], b[1]);
+                let high = vmlal_high_s16(high, a[2], b[2]);
+                vpaddq_s32(low, high)
+            };
+            let (even, odd) = (sum(twisted), sum(swapped));
+            let low = vuzp1q_s16(vreinterpretq_s16_s32(even), vreinterpretq_s16_s32(odd));
+            // Montgomery's reduction: the low halves of `sum` and `t q` are the same.
+            let t = vmulq_s16(low, vdupq_n_s16(Q_INVERSE));
+            let q = vdupq_n_s16(Q);
+            let even = vmlsl_s16(even, vget_low_s16(t), vget_low_s16(q));
+            let odd = vmlsl_high_s16(odd, t, q);
+            vtrn2q_s16(vreinterpretq_s16_s32(even), vreinterpretq_s16_s32(odd))
+        }
+    }
+}
+
+/// Two by two words are transposed at a time.
+#[inline]
+#[target_feature(enable = "neon")]
+fn separate<const W: usize>(words: &[[u64; W]; 25], to: &mut [[u8; BLOCK]; W]) {
+    if W % 2 != 0 {
+        return super::separate(words, to);
+    }
+    for (l, [first, second]) in to.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        for (k, words) in words.as_chunks::<2>().0.iter().enumerate() {
+            let [a, b] = [0, 1].map(|i| {
+                let row: &[u64; 2] = &words[i].as_chunks().0[l];
+                // SAFETY: 16 bytes.
+                unsafe { vld1q_u64(row.as_ptr()) }
+            });
+            store_16(
+                &mut first.as_chunks_mut().0[k],
+                vreinterpretq_u8_u64(vtrn1q_u64(a, b)),
+            );
+            store_16(
+                &mut second.as_chunks_mut().0[k],
+                vreinterpretq_u8_u64(vtrn2q_u64(a, b)),
+            );
+        }
     }
 }
 
 /// Eight numbers of 12 bits, given the places of the bytes in which they are.
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "neon")]
 fn twelve_bits(x: uint8x16_t, place: uint8x16_t) -> int16x8_t {
     let x = vreinterpretq_u16_u8(vqtbl1q_u8(x, place));
     let x = vshlq_u16(x, load_8([0, -4, 0, -4, 0, -4, 0, -4]));
@@ -152,6 +196,7 @@ fn twelve_bits(x: uint8x16_t, place: uint8x16_t) -> int16x8_t {
 const FIRST_TWELVE: [u8; 16] = [0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11];
 const LAST_TWELVE: [u8; 16] = [4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11, 12, 13, 14, 14, 15];
 
+#[target_feature(enable = "neon")]
 fn sample(_: Neon, block: &[u8; BLOCK], to: &mut Poly, mut count: usize) -> usize {
     let (first, last) = (load_16(&FIRST_TWELVE), load_16(&LAST_TWELVE));
     let q = vdupq_n_s16(Q);
@@ -187,6 +232,7 @@ fn sample(_: Neon, block: &[u8; BLOCK], to: &mut Poly, mut count: usize) -> usiz
     count
 }
 
+#[target_feature(enable = "neon")]
 fn noise(s: Neon, bytes: &[u8; 128], table: &NoiseTable, to: &mut Poly) {
     let (low, high) = (load_16(&table.low), load_16(&table.high));
     for (i, bytes) in bytes.as_chunks::<16>().0.iter().enumerate() {
@@ -208,6 +254,7 @@ fn noise(s: Neon, bytes: &[u8; 128], table: &NoiseTable, to: &mut Poly) {
     }
 }
 
+#[target_feature(enable = "neon")]
 fn encode(s: Neon, p: &Poly, f: Factor, to: &mut [u8; 384]) {
     let (f, q) = (s.factor(f), vdupq_n_s16(Q));
     let first = load_16(&[0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20]);
@@ -232,6 +279,7 @@ fn encode(s: Neon, p: &Poly, f: Factor, to: &mut [u8; 384]) {
     }
 }
 
+#[target_feature(enable = "neon")]
 fn decode(s: Neon, bytes: &[u8; 384], to: &mut Poly) -> bool {
     let (first, last) = (load_16(&FIRST_TWELVE), load_16(&LAST_TWELVE));
     let mut largest = vdupq_n_s16(0);
@@ -246,7 +294,8 @@ fn decode(s: Neon, bytes: &[u8; 384], to: &mut Poly) -> bool {
 }
 
 /// See [`Compress`].
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "neon")]
 fn compress<const D: u32>(x: int16x8_t) -> int16x8_t {
     let bias = vdupq_n_s16(Compress::<D>::BIAS);
     let scale = vdupq_n_s16(Compress::<D>::SCALE);
@@ -257,6 +306,7 @@ fn compress<const D: u32>(x: int16x8_t) -> int16x8_t {
     vandq_s16(t, vdupq_n_s16(Compress::<D>::MASK))
 }
 
+#[target_feature(enable = "neon")]
 fn compress_10(s: Neon, p: &Poly, e: &Poly, to: &mut [u8; 320]) {
     let first = load_16(&[0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 24]);
     let last = load_16(&[
@@ -277,6 +327,7 @@ fn compress_10(s: Neon, p: &Poly, e: &Poly, to: &mut [u8; 320]) {
     }
 }
 
+#[target_feature(enable = "neon")]
 fn decompress_10(s: Neon, bytes: &[u8; 320], to: &mut Poly) {
     let first = load_16(&[0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 8, 9]);
     let last = load_16(&[6, 7, 7, 8, 8, 9, 9, 10, 11, 12, 12, 13, 13, 14, 14, 15]);
@@ -298,6 +349,7 @@ fn decompress_10(s: Neon, bytes: &[u8; 320], to: &mut Poly) {
     }
 }
 
+#[target_feature(enable = "neon")]
 fn compress_4(s: Neon, p: &Poly, e: &Poly, to: &mut [u8; 128]) {
     // Sixteen coefficients as bytes.
     let sixteen = |i| {
@@ -316,6 +368,7 @@ fn compress_4(s: Neon, p: &Poly, e: &Poly, to: &mut [u8; 128]) {
     }
 }
 
+#[target_feature(enable = "neon")]
 fn decompress_4(s: Neon, bytes: &[u8; 128], to: &mut Poly) {
     let (zero, q) = (vdupq_n_u8(0), vdupq_n_s16(Q));
     for (i, bytes) in bytes.as_chunks::<16>().0.iter().enumerate() {
@@ -342,6 +395,7 @@ fn decompress_4(s: Neon, bytes: &[u8; 128], to: &mut Poly) {
     }
 }
 
+#[target_feature(enable = "neon")]
 fn add_message(s: Neon, message: &[u8; 32], to: &mut Poly) {
     let bits = load_8([1, 2, 4, 8, 16, 32, 64, 128]);
     let half = vdupq_n_s16(Q / 2 + 1);
@@ -353,6 +407,7 @@ fn add_message(s: Neon, message: &[u8; 32], to: &mut Poly) {
     }
 }
 
+#[target_feature(enable = "neon")]
 fn message(s: Neon, v: &Poly, w: &Poly, to: &mut [u8; 32]) {
     let (one, quarter) = (s.factor(Factor::ONE), vdupq_n_s16(Q / 4));
     let bits = vreinterpretq_u16_s16(load_8([1, 2, 4, 8, 16, 32, 64, 128]));
@@ -363,4 +418,4 @@ fn message(s: Neon, v: &Poly, w: &Poly, to: &mut [u8; 32]) {
     }
 }
 
-super::backend!(Neon, [], [4, 4, 2, 7]);
+super::backend!(Neon, ["neon"], [4, 4, 2, 8]);

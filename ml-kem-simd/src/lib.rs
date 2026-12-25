@@ -44,7 +44,7 @@ mod simd;
 #[cfg(test)]
 mod tests;
 
-use kem::{Private, Public, Room};
+use kem::{DecapsulationRoom, EncapsulationRoom, KeyRoom, Private, Public};
 use secret_bytes::{fill_random, wipe_slice, with_clean_stack, Secret};
 
 pub use secret_bytes::RandomError;
@@ -237,7 +237,7 @@ fn encapsulate(
     ciphertext: &mut [u8; CIPHERTEXT_LEN],
     shared_secret: &mut [u8; SHARED_SECRET_LEN],
 ) {
-    let mut room = Secret::<Room>::zeroed();
+    let mut room = Secret::<EncapsulationRoom>::zeroed();
     with_clean_stack::<STACK, _>(|| {
         with_backend!(b => kem::encapsulate(b, public, m, ciphertext, shared_secret, &mut room));
     });
@@ -281,7 +281,7 @@ impl DecapsulationKey {
             public,
             private,
         } = &mut *key;
-        let mut room = Secret::<Room>::zeroed();
+        let mut room = Secret::<KeyRoom>::zeroed();
         with_clean_stack::<STACK, _>(|| {
             with_backend!(b => {
                 kem::generate(b, seed, encapsulation_key, public, private, &mut room);
@@ -304,7 +304,7 @@ impl DecapsulationKey {
             public,
             private,
         } = &mut *key;
-        let mut room = Secret::<Room>::zeroed();
+        let mut room = Secret::<KeyRoom>::zeroed();
         let valid = with_clean_stack::<STACK, _>(|| {
             with_backend!(b => {
                 kem::read(b, bytes, encapsulation_key, public, private, &mut room)
@@ -340,7 +340,7 @@ impl DecapsulationKey {
         ciphertext: &[u8; CIPHERTEXT_LEN],
         shared_secret: &mut [u8; SHARED_SECRET_LEN],
     ) {
-        let mut room = Secret::<Room>::zeroed();
+        let mut room = Secret::<DecapsulationRoom>::zeroed();
         with_clean_stack::<STACK, _>(|| {
             with_backend!(b => {
                 kem::decapsulate(b, &self.public, &self.private, ciphertext, shared_secret, &mut room);

@@ -188,10 +188,13 @@ pub(crate) fn prepare<S: Simd>(s: S, p: &Poly, to: &mut Prepared) {
 /// The three products of algorithm 11 and their sum, reduced once.
 #[inline(always)]
 pub(crate) fn dot<S: Simd>(s: S, a: [&Poly; 3], b: &[Prepared; 3], to: &mut Poly) {
+    // Written out: closures for `map` do not always become a part of this.
+    let ([a0, a1, a2], [b0, b1, b2]) = (a, b);
     for i in 0..N / S::LANES {
-        let a = a.map(|a| s.load(&a.0, i));
-        let twisted = [0, 1, 2].map(|j: usize| s.load(&b[j].twisted.0, i));
-        let swapped = [0, 1, 2].map(|j: usize| s.load(&b[j].swapped.0, i));
+        let load = |p: &Poly| s.load(&p.0, i);
+        let a = [load(a0), load(a1), load(a2)];
+        let twisted = [load(&b0.twisted), load(&b1.twisted), load(&b2.twisted)];
+        let swapped = [load(&b0.swapped), load(&b1.swapped), load(&b2.swapped)];
         s.store(&mut to.0, i, s.dot(a, twisted, swapped));
     }
 }

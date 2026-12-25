@@ -4,7 +4,7 @@
 //! No comparison of secrets here, only arithmetic, so that there is nothing for the
 //! compiler to make a branch of.
 
-use super::{Backend, Compress, Poly, Prepared, Simd, BLOCK};
+use super::{separate, Backend, Compress, Poly, Prepared, Simd, BLOCK};
 use crate::field::{Factor, NoiseTable, Zetas, N, Q, Q_INVERSE};
 use crate::kernels;
 use core::array::from_fn;

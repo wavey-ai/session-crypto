@@ -2,7 +2,7 @@
 
 use super::files::{self, Ciphertext, DecapsulationKey, EncapsulationKey, Kem};
 use super::{for_each_backend, ForEach, Numbers};
-use crate::kem::{self, Private, Public, Room};
+use crate::kem::{self, KeyRoom, Private, Public};
 use crate::simd::Backend;
 use keccak_simd::{sha3_512, Shake128};
 use secret_bytes::Secret;
@@ -17,7 +17,7 @@ struct Key {
 }
 
 impl<B: Backend> With<B> {
-    fn key(&self, f: impl FnOnce(&mut Key, &mut Room)) -> Key {
+    fn key(&self, f: impl FnOnce(&mut Key, &mut KeyRoom)) -> Key {
         let mut key = Key {
             ek: [0; 1184],
             public: Public::ZERO,

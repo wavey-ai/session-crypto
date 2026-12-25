@@ -36,6 +36,24 @@ macro_rules! backend {
                 add_message(message: &[u8; 32], to: &mut Poly) = add_message;
                 message(v: &Poly, w: &Poly, to: &mut [u8; 32]) = message;
             }
+            super::backend! { $token, [$($features)?], separate }
+        }
+    };
+    ($token:ty, [$features:literal], separate) => {
+        #[inline(always)]
+        fn separate<const W: usize>(self, words: &[[u64; W]; 25], to: &mut [[u8; BLOCK]; W]) {
+            #[target_feature(enable = $features)]
+            fn compiled<const W: usize>(words: &[[u64; W]; 25], to: &mut [[u8; BLOCK]; W]) {
+                separate(words, to)
+            }
+            // SAFETY: `self` proves that the processor has these features.
+            unsafe { compiled(words, to) }
+        }
+    };
+    ($token:ty, [], separate) => {
+        #[inline(never)]
+        fn separate<const W: usize>(self, words: &[[u64; W]; 25], to: &mut [[u8; BLOCK]; W]) {
+            separate(words, to)
         }
     };
     ($token:ty, [$features:literal],
@@ -72,6 +90,14 @@ pub(crate) mod bounds;
     target_endian = "little"
 ))]
 pub(crate) mod neon;
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
 pub(crate) mod portable;
 
 /// A polynomial, or its transform.
@@ -101,8 +127,18 @@ pub(crate) struct Prepared {
 // SAFETY: as above.
 unsafe impl Plain for Prepared {}
 
-/// Bytes of a block of SHAKE128, and room for a load of a whole vector.
+/// Bytes of a block of SHAKE128, and 24 more, for loads and stores of whole vectors.
 pub(crate) const BLOCK: usize = 192;
+
+/// [`Backend::separate`] word by word, for a `W` that a processor has nothing better for.
+#[inline(always)]
+fn separate<const W: usize>(words: &[[u64; W]; 25], to: &mut [[u8; BLOCK]; W]) {
+    for (l, to) in to.iter_mut().enumerate() {
+        for (to, w) in to.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            *to = w[l].to_le_bytes();
+        }
+    }
+}
 
 /// Vectors of `i16`. Sums and differences wrap; that they never do is shown by
 /// `bounds.rs`, which runs the same code on intervals.
@@ -177,6 +213,8 @@ pub(crate) trait Backend: Copy + Send + Sync + 'static {
     /// For seven inputs and no long hash, 7 or 8.
     const NOISE_LANES: usize;
 
+    /// The first [`BLOCK`] bytes of each of `W` states of Keccak.
+    fn separate<const W: usize>(self, words: &[[u64; W]; 25], to: &mut [[u8; BLOCK]; W]);
     /// Algorithm 9. Coefficients within ±4095 give a result within ±20,000.
     fn ntt(self, p: &mut Poly);
     /// Algorithm 10 without the last multiplication by `128^-1`, of the result of

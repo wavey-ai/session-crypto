@@ -46,23 +46,41 @@ struct Noise {
 }
 
 /// Room for the secrets of an operation, made and wiped by its caller, so that the
-/// functions here need little of the stack.
+/// functions here need little of the stack. This one is for the making of a key.
 #[derive(Clone, Copy)]
-pub(crate) struct Room {
-    noise: Noise,
-    u: [Poly; K],
+pub(crate) struct KeyRoom {
+    /// `ρ || σ`.
+    derived: [u8; 64],
+    e: [Poly; K],
     w: Poly,
-    v: Poly,
-    /// `m || h`, for `G`.
-    message: [u8; 64],
+}
+
+/// For an encapsulation.
+#[derive(Clone, Copy)]
+pub(crate) struct EncapsulationRoom {
+    noise: Noise,
+    w: Poly,
     /// `K || r`.
     derived: [u8; 64],
+}
+
+/// For a decapsulation.
+#[derive(Clone, Copy)]
+pub(crate) struct DecapsulationRoom {
+    /// While the message is not known, `u` and `v` are where the errors will be.
+    again: EncapsulationRoom,
+    /// `m || h`, for `G`.
+    message: [u8; 64],
     rejection: [u8; 32],
     ciphertext: [u8; CIPHERTEXT_LEN],
 }
 
 // SAFETY: all zeroes are a value, and it owns nothing.
-unsafe impl Plain for Room {}
+unsafe impl Plain for KeyRoom {}
+// SAFETY: as above.
+unsafe impl Plain for EncapsulationRoom {}
+// SAFETY: as above.
+unsafe impl Plain for DecapsulationRoom {}
 
 impl Public {
     pub(crate) const ZERO: Self = Self {
@@ -196,7 +214,7 @@ pub(crate) fn generate<B: Backend>(
     ek: &mut [u8; ENCAPSULATION_KEY_LEN],
     public: &mut Public,
     private: &mut Private,
-    room: &mut Room,
+    room: &mut KeyRoom,
 ) {
     let (d, z) = seed.split_at(32);
     sha3_512(&[d, &[K as u8]], &mut room.derived);
@@ -210,7 +228,7 @@ pub(crate) fn generate_from<B: Backend>(
     ek: &mut [u8; ENCAPSULATION_KEY_LEN],
     public: &mut Public,
     private: &mut Private,
-    room: &mut Room,
+    room: &mut KeyRoom,
 ) {
     // Best with 2, 4 and 8 lanes: `s` and `e` as late as the second row allows.
     const QUEUE: [Job; K * K + 2 * K] = {
@@ -240,7 +258,7 @@ pub(crate) fn generate_from<B: Backend>(
         a: &mut public.a,
         ek,
         s: &mut private.s,
-        e: &mut room.noise.e1,
+        e: &mut room.e,
         w: &mut room.w,
         done: 0,
         rows: 0,
@@ -340,16 +358,16 @@ pub(crate) fn encapsulate<B: Backend>(
     m: &[u8; 32],
     ciphertext: &mut [u8; CIPHERTEXT_LEN],
     shared_secret: &mut [u8; 32],
-    room: &mut Room,
+    room: &mut EncapsulationRoom,
 ) {
     sha3_512(&[m, &public.h], &mut room.derived);
     let (k, r) = room.derived.split_at(32);
     let r = r.try_into().expect("32 bytes");
     let (noise, w) = (&mut room.noise, &mut room.w);
     if B::NOISE_LANES == 8 {
-        lanes::noise::<8>(r, |n, bytes| noise.take(b, n, start_of(bytes), w));
+        lanes::noise::<_, 8>(b, r, |n, bytes| noise.take(b, n, start_of(bytes), w));
     } else {
-        lanes::noise::<7>(r, |n, bytes| noise.take(b, n, start_of(bytes), w));
+        lanes::noise::<_, 7>(b, r, |n, bytes| noise.take(b, n, start_of(bytes), w));
     }
     encrypt(b, public, m, noise, w, ciphertext);
     shared_secret.copy_from_slice(k);
@@ -407,22 +425,24 @@ pub(crate) fn decapsulate<B: Backend>(
     private: &Private,
     ciphertext: &[u8; CIPHERTEXT_LEN],
     shared_secret: &mut [u8; 32],
-    room: &mut Room,
+    room: &mut DecapsulationRoom,
 ) {
     // `K-PKE.Decrypt`, algorithm 15.
     let (c1, c2) = ciphertext.split_at(320 * K);
-    for (u, c1) in room.u.iter_mut().zip(c1.as_chunks::<320>().0) {
+    let Noise { e1: u, e2: v, .. } = &mut room.again.noise;
+    let w = &mut room.again.w;
+    for (u, c1) in u.iter_mut().zip(c1.as_chunks::<320>().0) {
         b.decompress_10(c1, u);
         b.ntt(u);
     }
-    b.dot(room.u.each_ref(), &private.s, &mut room.w);
-    b.inverse_ntt(&mut room.w);
-    b.decompress_4(c2.try_into().expect("128 bytes"), &mut room.v);
+    b.dot(u.each_ref(), &private.s, w);
+    b.inverse_ntt(w);
+    b.decompress_4(c2.try_into().expect("128 bytes"), v);
     let (m, h) = room
         .message
         .split_first_chunk_mut::<32>()
         .expect("64 bytes");
-    b.message(&room.v, &room.w, m);
+    b.message(v, w, m);
     h.copy_from_slice(&public.h);
 
     const QUEUE: [Job; 8] = {
@@ -439,10 +459,10 @@ pub(crate) fn decapsulate<B: Backend>(
         z: &private.z,
         ciphertext,
         message: &room.message,
-        derived: &mut room.derived,
+        derived: &mut room.again.derived,
         is_derived: false,
-        noise: &mut room.noise,
-        w: &mut room.w,
+        noise: &mut room.again.noise,
+        w: &mut room.again.w,
     };
     run!(
         B::REJECTION_LANES,
@@ -457,8 +477,8 @@ pub(crate) fn decapsulate<B: Backend>(
         b,
         public,
         m,
-        &mut room.noise,
-        &mut room.w,
+        &mut room.again.noise,
+        &mut room.again.w,
         &mut room.ciphertext,
     );
 
@@ -466,7 +486,7 @@ pub(crate) fn decapsulate<B: Backend>(
     // is not told which.
     let same = Mask::equal_bytes(ciphertext, &room.ciphertext);
     shared_secret.copy_from_slice(&room.rejection);
-    same.assign(shared_secret, &room.derived[..32]);
+    same.assign(shared_secret, &room.again.derived[..32]);
 }
 
 /// The decapsulation key as in the standard: `dk_PKE || ek || H(ek) || z`.
@@ -502,7 +522,7 @@ pub(crate) fn read<B: Backend>(
     ek: &mut [u8; ENCAPSULATION_KEY_LEN],
     public: &mut Public,
     private: &mut Private,
-    room: &mut Room,
+    room: &mut KeyRoom,
 ) -> bool {
     let (dk_pke, rest) = dk.split_at(VECTOR_LEN);
     for (i, prepared) in private.s.iter_mut().enumerate() {
@@ -528,7 +548,7 @@ pub(crate) fn read<B: Backend>(
 }
 
 #[cfg(test)]
-impl Room {
+impl KeyRoom {
     pub(crate) fn set_derived(&mut self, derived: &[u8; 64]) {
         self.derived = *derived;
     }
