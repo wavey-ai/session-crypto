@@ -115,11 +115,20 @@ whole vectors was slower on both machines (stores across cache lines into the
 - Registers: every kernel ends with zeroes in all the registers that it need not
   restore (`src/kernels/clear.rs`). Without that, a signal that comes afterwards, or a
   panic that is caught, writes nearly all of the last states to memory that nobody
-  wipes, and from a whole state the input can be computed back. What remains: words of
-  the output that were copied after the last permutation, and words of the input after
-  `absorb` or `start` with less than a block, are still in registers when the function
-  returns. A signal that comes *during* an operation saves whatever is in them then; no
-  library can prevent that.
+  wipes, and from a whole state the input can be computed back. On AArch64 Linux those
+  registers include x18, which the compiler uses there like any scratch register: it
+  was left out until 25 December 2026, and `tests/residue.rs` found words of a state in
+  it, for aarch64-unknown-linux-gnu under qemu-user; it passes there now. x18 is zeroed
+  by a call right after each kernel, which costs 3 instructions a kernel (exact counts
+  under qemu-user: 4,182 against 4,179 for SHA3-512 of 33 bytes) and leaves the kernels
+  as they were, instruction for instruction; zeroed in the kernel itself, it changed how
+  the compiler gave out registers there, and one state took 19 instructions more, though
+  8 states took 2,040 fewer. On macOS, Android and Windows x18 is the system's, and the
+  code is as before. What remains:
+  words of the output that were copied after the last permutation, and words of the
+  input after `absorb` or `start` with less than a block, are still in registers when
+  the function returns. A signal that comes *during* an operation saves whatever is in
+  them then; no library can prevent that.
 
 ## Speed
 

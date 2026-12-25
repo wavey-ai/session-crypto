@@ -52,7 +52,14 @@ const P_INVERSE: u64 = {
 type Matrix = [i64; 4];
 
 /// 59 division steps on the lowest 62 bits of f and g, with ζ = -(δ + 1/2). Returns ζ
-/// and the matrix, times 2^62: each entry is at most 2^62 in magnitude.
+/// and the matrix, times 2^62, with |u| + |v| <= 2^62 and |q| + |r| <= 2^62.
+///
+/// Why: one step, as a matrix on (f, g), is (0, 1; -1/2, 1/2), (1, 0; 0, 1/2) or
+/// (1, 0; 1/2, 1/2). Its new first row is the old first or second, and its new second
+/// row half the old second, or half the sum or difference of the two. So if the sum of
+/// the magnitudes in each row is at most 1 before, it is after; and it is 1 for the
+/// identity at the start. The steps depend only on the lowest bit of g after each step,
+/// which the lowest 59 bits of f and g decide.
 #[inline(always)]
 fn steps(mut zeta: i64, f: u64, g: u64) -> (i64, Matrix) {
     // The matrix of the steps so far, times 2^(3 + i) after i steps: so the first row
@@ -122,6 +129,14 @@ fn apply_to_fg(f: &mut [i64; 5], g: &mut [i64; 5], t: &Matrix) {
 
 /// (d, e) := ((u·d + v·e)/2^62, (q·d + r·e)/2^62) modulo p: a multiple of p is added
 /// first that makes the division exact. From -2·p < d, e < p it stays there.
+///
+/// Why, for d (e alike): u·p is added if d < 0 and v·p if e < 0, which is u·d' + v·e'
+/// with d' and e' from -p to p, d' = d + p or d, so the sum is between -2^62·p and
+/// 2^62·p, as |u| + |v| <= 2^62 (see [`steps`]). Then k·p is taken away, with k from 0
+/// to 2^62 - 1 such that the lowest 62 bits become zero, which gives more than
+/// -2·2^62·p and less than 2^62·p, and after the division more than -2·p and less than
+/// p. `d_and_e_stay_in_range` tests it at those limits, `normalize_takes_the_whole_range`
+/// the rest of the way.
 #[inline(always)]
 fn apply_to_de(d: &mut [i64; 5], e: &mut [i64; 5], t: &Matrix) {
     let [u, v, q, r] = *t;
@@ -160,7 +175,8 @@ fn apply_to_de(d: &mut [i64; 5], e: &mut [i64; 5], t: &Matrix) {
 }
 
 /// `sign·d` from 0 to p - 1, given -2·p < d < p and a `sign` whose sign is that of
-/// ±1.
+/// ±1: p is added if d < 0, which gives -p < d < p, then it is negated if the sign says
+/// so, and p is added once more if it is below 0.
 #[inline(always)]
 fn normalize(d: &mut [i64; 5], sign: i64) {
     let add_p = |d: &mut [i64; 5]| {
@@ -221,7 +237,7 @@ pub(crate) fn invert(x: &[u64; 4]) -> [u64; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{invert, M62, P62, P_INVERSE};
+    use super::{apply_to_de, invert, normalize, steps, Matrix, M62, P62, P_INVERSE};
     use crate::field::Fe;
     use crate::reference;
 
@@ -265,6 +281,169 @@ mod tests {
             if x != [0; 4] {
                 assert_eq!(reference::mul(&x, &invert(&x)), [1, 0, 0, 0]);
             }
+        }
+    }
+    /// n - 2·p for n below 3·p, as the division steps keep d and e: the lower four limbs
+    /// from 0 to 2^62 - 1, the top one with the sign.
+    fn signed(n: &[u64; 5]) -> [i64; 5] {
+        let two_p = [M62 - 37, M62, M62, M62, 255];
+        let mut borrow = 0i64;
+        core::array::from_fn(|i| {
+            let d = n[i] as i64 - two_p[i] as i64 + borrow;
+            borrow = d >> 62;
+            if i < 4 {
+                d & M62 as i64
+            } else {
+                d
+            }
+        })
+    }
+    /// The same number modulo p, and whether it is above -2·p and below p.
+    fn value(d: &[i64; 5]) -> ([u64; 4], bool) {
+        // d + 4·p, which is above zero for all d here.
+        let four_p = [M62 - 75, M62, M62, M62, 511];
+        let mut carry = 0i64;
+        let n: [u64; 5] = core::array::from_fn(|i| {
+            let x = d[i] + four_p[i] as i64 + carry;
+            carry = x >> 62;
+            if i < 4 {
+                x as u64 & M62
+            } else {
+                x as u64
+            }
+        });
+        let above = |a: &[u64; 5], b: &[u64; 5]| a.iter().rev().gt(b.iter().rev());
+        let five_p = [M62 - 94, M62, M62, M62, 639];
+        let two_p = [M62 - 37, M62, M62, M62, 255];
+        (
+            reference::of_limbs(&n, &[62]),
+            above(&n, &two_p) && above(&five_p, &n),
+        )
+    }
+    /// Numbers above -2·p and below p: at both ends, near -p and 0, and between.
+    fn within(state: &mut u64) -> [i64; 5] {
+        let mut n: [u64; 5] = match reference::next(state) % 6 {
+            0 => [1 + reference::next(state) % 9, 0, 0, 0, 0],
+            1 => [
+                M62 - 56 - 1 - reference::next(state) % 9,
+                M62,
+                M62,
+                M62,
+                383,
+            ],
+            2 => [
+                M62 - 18 - 4 + reference::next(state) % 9,
+                M62,
+                M62,
+                M62,
+                127,
+            ],
+            3 => [
+                M62 - 37 - 4 + reference::next(state) % 9,
+                M62,
+                M62,
+                M62,
+                255,
+            ],
+            _ => core::array::from_fn(|_| reference::next(state) & M62),
+        };
+        n[4] %= 384;
+        signed(&n)
+    }
+
+    #[test]
+    fn normalize_takes_the_whole_range() {
+        let mut state = 6;
+        for _ in 0..20_000 {
+            let d = within(&mut state);
+            let (v, ok) = value(&d);
+            assert!(ok, "{d:x?}");
+            for sign in [0, -1] {
+                let mut n = d;
+                normalize(&mut n, sign);
+                let want = if sign == 0 {
+                    v
+                } else {
+                    reference::sub(&[0; 4], &v)
+                };
+                let n = n.map(|l| l as u64);
+                let words = [
+                    n[0] | n[1] << 62,
+                    n[1] >> 2 | n[2] << 60,
+                    n[2] >> 4 | n[3] << 58,
+                    n[3] >> 6 | n[4] << 56,
+                ];
+                assert_eq!(words, want, "{d:x?} {sign}");
+                assert!(n[4] < 128);
+            }
+        }
+    }
+
+    /// d and e stay within their range, for the matrices of real steps and for those at the
+    /// limit, |u| + |v| = |q| + |r| = 2^62.
+    #[test]
+    fn d_and_e_stay_in_range() {
+        let mut state = 7;
+        for i in 0..20_000 {
+            let (mut d, mut e) = (within(&mut state), within(&mut state));
+            let t: Matrix = if i % 2 == 0 {
+                let zeta = (reference::next(&mut state) % 64) as i64 - 32;
+                steps(
+                    zeta,
+                    reference::next(&mut state) | 1,
+                    reference::next(&mut state),
+                )
+                .1
+            } else {
+                let mut row = || {
+                    let a = match reference::next(&mut state) % 3 {
+                        0 => 0,
+                        1 => 1 << 62,
+                        _ => reference::next(&mut state) & M62,
+                    } as i64;
+                    let b = (1 << 62) - a;
+                    let s = reference::next(&mut state);
+                    [
+                        if s & 1 == 0 { a } else { -a },
+                        if s & 2 == 0 { b } else { -b },
+                    ]
+                };
+                let ([u, v], [q, r]) = (row(), row());
+                [u, v, q, r]
+            };
+            let (d0, e0) = (d, e);
+            apply_to_de(&mut d, &mut e, &t);
+            assert!(
+                value(&d).1 && value(&e).1,
+                "{d0:x?} {e0:x?} {t:x?} -> {d:x?} {e:x?}"
+            );
+        }
+    }
+    /// The first ends below -p before the last step, as one random number in some 10^8
+    /// does; the others need more than 531 division steps, so all ten rounds.
+    #[test]
+    fn rare_numbers() {
+        for x in [
+            [
+                0x95ec713b78b500c8,
+                0x5d488a34137a536f,
+                0xaf9922dbfa8e2bbb,
+                0x299f92f9f73e1999,
+            ],
+            [
+                0xe8ff0e164284c031,
+                0x683ebbc866c6ab27,
+                0xf6f75d1171df4972,
+                0x76c0f612b513d70b,
+            ],
+            [
+                0x62adde07282de342,
+                0x62338672c58b01e1,
+                0x6561f5aaccb8a24f,
+                0x5350d5f66f269262,
+            ],
+        ] {
+            assert_eq!(reference::mul(&x, &invert(&x)), [1, 0, 0, 0], "{x:x?}");
         }
     }
 }

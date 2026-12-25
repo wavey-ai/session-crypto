@@ -82,12 +82,57 @@ pub(super) fn after_avx512() {
             "zmm24" "zmm25" "zmm26" "zmm27" "zmm28" "zmm29" "zmm30" "zmm31");
 }
 
-/// Without x18, which belongs to the system.
+/// Without x18: see [`after_kernel`].
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn general() {
     zeroes!(0u64, "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8"
             "x9" "x10" "x11" "x12" "x13" "x14" "x15" "x16" "x17");
+}
+
+/// Zeroes x18 after a kernel has returned, where x18 is not the system's, as on Linux:
+/// there the compiler uses it like x17, and the kernels left words of a state in it
+/// (tests/residue.rs, `registers`, under qemu-user, 25 December 2026). The targets where
+/// it is the system's, and Rust refuses it, are those of `wipe` in
+/// secret-bytes/src/registers.rs.
+///
+/// Not in the kernels themselves: named there, x18 changed how the compiler gave out
+/// registers in the whole permutation, and one state took 19 instructions more (4,198
+/// against 4,179 for SHA3-512 of 33 bytes, exact counts under qemu-user), 12 more with a
+/// call to `x18` at the end of the kernel. A call after the kernel leaves the kernel as
+/// it was; the kernel's own call has already taken every register that a call may take.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(super) fn after_kernel() {
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "windows",
+        target_os = "fuchsia",
+        target_os = "trusty",
+        target_os = "uefi",
+        target_os = "vxworks",
+        target_env = "ohos"
+    )))]
+    x18();
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    not(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "windows",
+        target_os = "fuchsia",
+        target_os = "trusty",
+        target_os = "uefi",
+        target_os = "vxworks",
+        target_env = "ohos"
+    ))
+))]
+#[inline(never)]
+fn x18() {
+    zeroes!(0u64, "x18");
 }
 
 /// Without v8 to v15, of which half is the caller's: the scalar kernel does not use them,

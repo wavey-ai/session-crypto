@@ -113,7 +113,11 @@ with AVX2 (Blood 304,315, before 406,543).
 On AArch64 only instructions could be counted, under qemu-user on x86-64 (one line a
 guest instruction, aarch64-unknown-linux-gnu, varying by a few hundred from run to run):
 `public_key` about 151,300 against 158,000 before, `shared_secret` about 459,950 against
-462,300. With Fermat's inversion kept there, the public key took 154,760, and the shared
+462,300. Counted again later, exactly, by a plugin of qemu that adds up the instructions
+of each block that runs, with addresses not randomised (`setarch -R`) and a loop that
+does nothing else (the scalar kernel): `public_key` 151,366 and `shared_secret` 459,926,
+of which one is the zeroing of x18 (151,365 and 459,925 without it); now and then a run
+takes some 8,700 more in all, from outside the calls. With Fermat's inversion kept there, the public key took 154,760, and the shared
 secret 463,350, more than before, as the compiler gave the ladder's function one more
 slot on the stack. On the Apple M4, before these changes: `public_key` 118,460 and the
 scalar `shared_secret` 314,790 instructions retired (`/usr/bin/time -l`, to about 20).
@@ -157,7 +161,18 @@ the rest is older and was not repeated.
   of sums does not compile. What enters from elsewhere (the table, the conversion from
   bytes, the constants) is checked in
   `field/tests.rs::limits_of_what_comes_from_elsewhere`. The division steps are not
-  proved this way: their bounds are argued in `src/inverse.rs` and tested.
+  proved this way: their bounds are argued in `src/inverse.rs`, at `steps`,
+  `apply_to_de` and `normalize`, and tested where they are tight: `normalize` over the
+  whole range from -2·p to p, `apply_to_de` with d and e at both ends and matrices with
+  |u| + |v| = 2^62, and three rare inputs, one of which ends below -p before the last
+  round (one of 225 million random inputs in the review) and two that need all ten
+  rounds. Those tests came after a review that planted faults: without the first
+  addition of p in `normalize` and without the sign correction for e in `apply_to_de`,
+  all tests of the crate passed, in release builds too (checked again here), and with
+  nine rounds instead of ten only the RFC's million iterations in release builds failed
+  (as the review found). Each of those three, and two more (the sign correction for d,
+  the last addition of p), now makes at least one of the new tests fail, in release and
+  in dev builds. The number of steps is not proved here (see below).
 - **Results at the limits**: every operation against a plain reference (`src/reference.rs`,
   four words and the school method), at all limbs at their limit and near it, and
   random; `to_words` for every number from p - 51 to p + 8211 with what is more than p in
@@ -205,7 +220,10 @@ the rest is older and was not repeated.
   named above for the trace. On the way, a first version of the SSE2 look-up left a mask
   in k0 in the builds for AVX-512 (`x86-64-v4` and native): the compiler had made its
   comparison in a mask register, which `wipe_registers` cannot reach. The masks are made
-  in general registers now, in the AVX2 look-up as well. Before the changes: the stack is
+  in general registers now, in the AVX2 look-up as well, and `tools/check.sh` runs the
+  residue tests of every crate once more in a build for `x86-64-v4` where the processor
+  has AVX-512: with the comparison put back, that step fails and the others pass.
+  Before the changes: the stack is
   wiped 8 KiB deep; the deepest that the work went was 3.6 KiB, in fourteen builds from
   level 1 up. A `SecretKey` is zeroes when its memory is given back, also after a panic
   (`tests/secret_key.rs`).
@@ -214,10 +232,17 @@ the rest is older and was not repeated.
   on the Apple M4 (macOS), those of the stack and the registers included, and
   AddressSanitizer with checks for undefined behaviour and for overflow found nothing,
   in all three ladders; neither was repeated. After the changes, for
-  aarch64-unknown-linux-gnu under qemu-user on the Zen 5: all tests pass but the two that
-  look at the registers, which find 4 words after `public_key` and after the life of a
-  `SecretKey`; both fail the same way with the code from before (e91f511). Whether that
-  is qemu or the code, only an ARM processor can tell. Type-checked after the changes,
+  aarch64-unknown-linux-gnu under qemu-user on the Zen 5, all tests pass. The two that
+  look at the registers first found 4 words after `public_key` and after the life of a
+  `SecretKey`, also with the code from before (e91f511). That was the code and not qemu:
+  on Linux, x18 is a scratch register that the compiler used for a limb of the last
+  multiplication, and `wipe_registers` did not zero it (it does now, on every target
+  where Rust lets a program name it; Apple, Android and Windows keep it for the system,
+  and no function there uses it). The register tests of secret-bytes and of keccak-simd
+  failed for the same reason, and pass now too. `tools/check.sh` runs the tests of the
+  stack and the registers of every crate for that target under qemu-user, where qemu and
+  the cross linker are installed (the Zen 5 build machine; on the Zen 3 it says
+  SKIPPED). Type-checked after the changes,
   without warnings, for x86-64, i686 and AArch64 Linux (gnu and musl where there is one),
   RISC-V, LoongArch and POWER Linux, Android on AArch64, macOS and iOS, FreeBSD on
   x86-64, and Windows (msvc and gnu on x86-64, msvc on i686); five other targets had no
@@ -236,11 +261,17 @@ the rest is older and was not repeated.
   here, and the paper of Bernstein and Yang was not read (it could not be fetched).
   The tests would not find an input that needs more steps.
 - Zen 3 was only measured on a shared machine; see above.
-- **Without optimisation, secrets stay on the stack**: before the changes, at
-  `opt-level = 0` the AVX2 ladder went 257 KiB deep and the public key 47, and 8 are
-  wiped (not measured again). Cargo does not take the `opt-level = 2` of this workspace's
-  `dev` profile along to a workspace that depends on this crate; that one has to say so
-  itself:
+- **Without optimisation, secrets stay on the stack, and much of it is needed**: at
+  `opt-level = 0` the smallest stack of a thread in which a call works (Zen 5, in steps
+  of 4 KiB, 25 December 2026) is 682 KiB for `public_key` with AVX2, 347 KiB with IFMA
+  and 75 KiB with the scalar kernel, against 107 KiB before the changes, when it had one
+  kernel; for `shared_secret`, 283 KiB with AVX2 (before 291), 147 KiB with IFMA (175),
+  and the least that was tried, 11 KiB, with the scalar ladder (55). Only 8 KiB are
+  wiped. So an unoptimised build that makes a public key on a thread of 512 KiB worked
+  before and now overflows its stack on a processor with AVX2 but without IFMA, a Zen 3
+  say. Cargo does not take the `opt-level = 2` of this workspace's `dev` profile along to
+  a workspace that depends on this crate; that one has to say so itself, which also
+  takes every one of those calls down to the least that was tried, 11 KiB:
 
   ```toml
   [profile.dev.package.x25519-simd]
@@ -253,8 +284,8 @@ the rest is older and was not repeated.
   being done has the kernel put them on the stack, wherever that is; if the program has not
   given signals a stack of their own, the wipe at the end goes over 8 KiB of it. In k0,
   the mask register that `wipe_registers` cannot reach, the tests found nothing of the
-  secret in the builds named above, but nothing stops another compiler from putting
-  something there.
+  secret in the builds named above (and `tools/check.sh` looks in a build for
+  `x86-64-v4`), but nothing stops another compiler from putting something there.
 - The IFMA kernel has not been run under a tool that follows a secret as valgrind does;
   see above for what was done instead. Nor has anything on AArch64.
 - dalek was not compared on the Apple M4 (see above).

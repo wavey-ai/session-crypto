@@ -418,6 +418,8 @@ impl Kernel {
                 Self::NeonSha3x2 => with!(neon_x2, 2),
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        clear::after_kernel();
     }
 }
 

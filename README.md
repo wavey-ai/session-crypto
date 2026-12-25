@@ -68,7 +68,11 @@ audited. The names are working names. Nothing here is on crates.io.
 
 `tests/residue.rs` of a crate looks for what is left on the stack; it counts in a
 release build, `cargo test --release`. `test_support::registers` does the same for the
-registers, where `secret_bytes::wipe_registers` is used.
+registers, where `secret_bytes::wipe_registers` is used. `tools/check.sh` runs those
+tests once more in a build for `x86-64-v4` where the processor has AVX-512, and for
+`aarch64-unknown-linux-gnu` under qemu-user where qemu, the cross linker and that
+standard library are installed; elsewhere it says SKIPPED. Each of the two found
+something that no other build showed (25 December 2026).
 
 memcheck sees only code that valgrind can run, and valgrind (3.25) has no AVX-512,
 SHA-NI, VAES or GFNI. It says nothing if one is left out: a test has to look at which

@@ -37,12 +37,15 @@
 //! The inversion at the end is by division steps (`inverse.rs`). All of it is constant
 //! time: no branch, address or division depends on a secret. In an optimised build no
 //! secret is left on the stack or, on x86-64 and AArch64, in a register once a function
-//! has returned. What has been checked, and how, is in the README.
+//! has returned, in the builds that were tested; on AArch64 that is Linux under qemu-user
+//! and, before the changes of 25 December 2026, macOS on the Apple M4. What has been
+//! checked, and how, is in the README.
 //!
 //! **An unoptimised build leaves secrets on the stack**, as the functions need many times
-//! as much of it as is wiped. Cargo takes the profile from the workspace that is built,
-//! not from this one, so whoever uses this crate and also runs debug builds with keys that
-//! matter should have this in their own `Cargo.toml`:
+//! as much of it as is wiped: up to 682 KiB (`public_key` with AVX2), which overflows a
+//! thread with a smaller stack. Cargo takes the profile from the workspace that is built,
+//! not from this one, so whoever uses this crate and also runs debug builds should have
+//! this in their own `Cargo.toml`, which avoids both:
 //!
 //! ```toml
 //! [profile.dev.package.x25519-simd]
@@ -92,7 +95,8 @@ impl std::error::Error for AllZero {}
 
 /// How much of the stack is wiped after the work: more than it takes in an optimised
 /// build, which is less than 4 KiB. `tests/residue.rs` finds out whether it is enough.
-/// Without optimisation it is not: there the AVX2 ladder takes 257 KiB.
+/// Without optimisation it is not: there a thread needs a stack of 682 KiB for
+/// `public_key` with AVX2 and of 283 KiB for the AVX2 ladder (Zen 5, 25 December 2026).
 const STACK: usize = 8192;
 
 /// The scalar of RFC 7748, section 5: the lowest three bits cleared, the highest
