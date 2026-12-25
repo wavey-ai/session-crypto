@@ -1,11 +1,27 @@
 //! `N` inputs of equal length at once.
 
+use crate::permutation::STACK;
 use crate::{State, SHA3, SHA3_256_RATE, SHA3_512_RATE, SHAKE, SHAKE128_RATE, SHAKE256_RATE};
+use secret_bytes::with_clean_stack;
 
 /// Absorbs `N` messages, each `first` and then its own of `last`, with the
 /// padding, and leaves the states before the permutation that gives output.
 #[inline]
 fn absorb<const RATE: usize, const N: usize>(
+    state: &mut State<N>,
+    first: [&[u8]; N],
+    last: [&[u8]; N],
+    domain: u8,
+) {
+    if first[0].len() + last[0].len() < RATE {
+        absorb_blocks::<RATE, N>(state, first, last, domain);
+    } else {
+        with_clean_stack::<STACK, _>(|| absorb_blocks::<RATE, N>(state, first, last, domain));
+    }
+}
+
+#[inline]
+fn absorb_blocks<const RATE: usize, const N: usize>(
     state: &mut State<N>,
     first: [&[u8]; N],
     last: [&[u8]; N],
@@ -21,7 +37,7 @@ fn absorb<const RATE: usize, const N: usize>(
             for (j, part) in parts.iter().enumerate() {
                 state.xor(j, used, &part[done..end]);
             }
-            state.permute();
+            state.permute_here();
             (done, used) = (end, 0);
         }
         for (j, part) in parts.iter().enumerate() {
@@ -101,17 +117,39 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
     ///
     /// If the streams have not been started.
     #[inline]
-    pub fn squeeze<const M: usize>(&mut self, mut out: [&mut [u8; M]; N]) {
+    pub fn squeeze<const M: usize>(&mut self, out: [&mut [u8; M]; N]) {
         assert!(self.used <= RATE, "squeeze before start");
+        if M <= RATE - self.used {
+            self.squeeze_blocks(out);
+        } else {
+            with_clean_stack::<STACK, _>(|| self.squeeze_blocks(out));
+        }
+    }
+
+    #[inline]
+    fn squeeze_blocks<const M: usize>(&mut self, mut out: [&mut [u8; M]; N]) {
         let mut done = 0;
         while done < M {
             if self.used == RATE {
-                self.state.permute();
+                self.state.permute_here();
                 self.used = 0;
             }
             let len = (M - done).min(RATE - self.used);
-            for (j, out) in out.iter_mut().enumerate() {
-                self.state.read(j, self.used, &mut out[done..done + len]);
+            if self.used % 8 == 0 && len % 8 == 0 {
+                // Whole words, as they mostly are: word by word, without what
+                // `read` does for the bytes of a word.
+                let first = self.used / 8;
+                let words = &self.state.words()[first..first + len / 8];
+                for (j, out) in out.iter_mut().enumerate() {
+                    let (out, _) = out[done..done + len].as_chunks_mut::<8>();
+                    for (out, word) in out.iter_mut().zip(words) {
+                        *out = word[j].to_le_bytes();
+                    }
+                }
+            } else {
+                for (j, out) in out.iter_mut().enumerate() {
+                    self.state.read(j, self.used, &mut out[done..done + len]);
+                }
             }
             self.used += len;
             done += len;
@@ -139,8 +177,10 @@ fn hash<const RATE: usize, const N: usize, const L: usize, const LEN: usize>(
 ) {
     let mut state = State::<N>::new();
     let inputs = inputs.map(|i| &i[..]);
-    absorb::<RATE, N>(&mut state, inputs, [&[]; N], SHA3);
-    state.permute();
+    with_clean_stack::<STACK, _>(|| {
+        absorb_blocks::<RATE, N>(&mut state, inputs, [&[]; N], SHA3);
+        state.permute_here();
+    });
     for (j, out) in out.iter_mut().enumerate() {
         state.read(j, 0, *out);
     }

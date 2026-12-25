@@ -1,6 +1,8 @@
 //! One input: SHA3 and SHAKE (FIPS 202, 4 to 6).
 
+use crate::permutation::STACK;
 use crate::{State, SHA3, SHA3_256_RATE, SHA3_512_RATE, SHAKE, SHAKE128_RATE, SHAKE256_RATE};
+use secret_bytes::with_clean_stack;
 
 /// A state, and how many bytes of its current block have been used.
 struct Sponge<const RATE: usize> {
@@ -25,16 +27,27 @@ impl<const RATE: usize> Sponge<RATE> {
 
     /// Leaves `used` below the rate.
     #[inline]
-    fn absorb(&mut self, mut bytes: &[u8]) {
+    fn absorb(&mut self, bytes: &[u8]) {
+        let rest = if bytes.len() < RATE - self.used {
+            bytes
+        } else {
+            with_clean_stack::<STACK, _>(|| self.absorb_blocks(bytes))
+        };
+        self.state.xor(0, self.used, rest);
+        self.used += rest.len();
+    }
+
+    /// Absorbs the blocks that `bytes` fills, and returns what is left.
+    #[inline]
+    fn absorb_blocks<'a>(&mut self, mut bytes: &'a [u8]) -> &'a [u8] {
         while bytes.len() >= RATE - self.used {
             let (block, rest) = bytes.split_at(RATE - self.used);
             self.state.xor(0, self.used, block);
-            self.state.permute();
+            self.state.permute_here();
             self.used = 0;
             bytes = rest;
         }
-        self.state.xor(0, self.used, bytes);
-        self.used += bytes.len();
+        bytes
     }
 
     /// The end of the message. Leaves `used` at the rate: nothing to read yet.
@@ -45,10 +58,20 @@ impl<const RATE: usize> Sponge<RATE> {
     }
 
     #[inline]
-    fn squeeze(&mut self, mut out: &mut [u8]) {
+    fn squeeze(&mut self, out: &mut [u8]) {
+        if out.len() <= RATE - self.used {
+            self.state.read(0, self.used, out);
+            self.used += out.len();
+        } else {
+            with_clean_stack::<STACK, _>(|| self.squeeze_blocks(out));
+        }
+    }
+
+    #[inline]
+    fn squeeze_blocks(&mut self, mut out: &mut [u8]) {
         while !out.is_empty() {
             if self.used == RATE {
-                self.state.permute();
+                self.state.permute_here();
                 self.used = 0;
             }
             let len = out.len().min(RATE - self.used);

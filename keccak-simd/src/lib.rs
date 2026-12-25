@@ -44,6 +44,7 @@
 //! is hashed; the lengths are public. States are wiped when dropped.
 
 mod batch;
+mod kernels;
 mod permutation;
 mod sponge;
 
