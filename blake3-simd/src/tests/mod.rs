@@ -174,21 +174,56 @@ fn input_in_pieces() {
                     end = end.next_multiple_of([64, 1024, 16 * 1024][random.below(3)]);
                 }
                 let end = end.min(input.len());
-                hasher.take(kernel, &input[done..end]);
+                hasher.update_with(kernel, &input[done..end]);
                 done = end;
                 if random.below(20) == 0 && done <= 20_000 {
                     // To look at it on the way changes nothing.
                     let mut out = [0; 77];
-                    hasher.root(kernel, &mut out);
+                    hasher.finalize_with(kernel, &mut out);
                     let expected = reference::hash(&key, mode.flags, &input[..done], 77);
                     assert_eq!(out[..], expected, "{kernel:?} {done}");
                 }
             }
             let mut out = [0; 32];
-            hasher.root(kernel, &mut out);
+            hasher.finalize_with(kernel, &mut out);
             let mut expected = [0; 32];
             one_shot(kernel, &key, mode, input, &mut expected);
             assert_eq!(out, expected, "{kernel:?} {}", input.len());
+        }
+    }
+}
+
+/// Two pieces that begin and end around the limits of chunks: every place of the tree at which
+/// up to 70 chunks can come, and whether the last of them is whole or not. After each of the
+/// two the hash is asked for, which must not change what follows.
+#[test]
+fn chunks_at_every_place() {
+    let mut random = Random(7);
+    let input = random.bytes(141 * 1024);
+    let key = random.key();
+    let most = if cfg!(debug_assertions) { 9 } else { 70 };
+    let ends: Vec<usize> = (0..=2 * most)
+        .flat_map(|chunks| [1024 * chunks, 1024 * chunks + 1, 1024 * chunks + 1000])
+        .collect();
+    let expected: Vec<Vec<u8>> = ends
+        .iter()
+        .map(|&end| reference::hash(&key, Mode::KEYED_HASH.flags, &input[..end], 32))
+        .collect();
+    for kernel in Kernel::available() {
+        for (i, &first) in ends.iter().enumerate().take(3 * most) {
+            for (j, &second) in ends.iter().enumerate().skip(i) {
+                // All of the shorter ones, and some of the others.
+                if second - first > 1024 * most || (second > 20_000 && random.below(8) > 0) {
+                    continue;
+                }
+                let mut hasher = Hasher::with(&key, Mode::KEYED_HASH);
+                for (from, to, number) in [(0, first, i), (first, second, j)] {
+                    hasher.update_with(kernel, &input[from..to]);
+                    let mut out = [0; 32];
+                    hasher.finalize_with(kernel, &mut out);
+                    assert_eq!(out[..], expected[number], "{kernel:?}: {first}, {second}");
+                }
+            }
         }
     }
 }
@@ -237,10 +272,26 @@ fn best_kernels_are_used() {
     #[cfg(target_arch = "x86_64")]
     let expected = {
         use std::arch::is_x86_feature_detected as has;
-        // Which of the two depends on who made it: see `two_cycles_in_vectors`.
         if has!("avx512f") && has!("avx512vl") && has!("avx2") {
-            assert!(["Kernel(Avx512)", "Kernel(Avx512Scalar)"].contains(&&best[..]));
-            return;
+            // Which of the two depends on who made it: see `two_cycles_in_vectors`. Here it is
+            // what Linux says about the processor.
+            let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") else {
+                assert!(["Kernel(Avx512)", "Kernel(Avx512Scalar)"].contains(&&best[..]));
+                println!("SKIPPED: which of the two, as there is no /proc/cpuinfo");
+                return;
+            };
+            let says = |name: &str| {
+                let mut lines = cpuinfo.lines().filter_map(|line| line.split_once(':'));
+                let line = lines.find(|(what, _)| what.trim() == name);
+                line.expect("a line for it").1.trim().to_string()
+            };
+            let (vendor, family) = (says("vendor_id"), says("cpu family"));
+            println!("{vendor}, family {family}");
+            if vendor == "AuthenticAMD" && family == "26" {
+                "Kernel(Avx512Scalar)"
+            } else {
+                "Kernel(Avx512)"
+            }
         } else if has!("avx2") {
             "Kernel(Avx2)"
         } else if has!("sse4.1") {
@@ -287,15 +338,14 @@ fn memcheck_every_kernel() {
                 assert_eq!(found, 0, "{kernel:?} {len} {wanted}");
                 assert!(is_secret(&out[..32]), "{kernel:?}");
             }
-            let mut out = [0; 32];
-            let found = findings(|| {
-                let mut hasher = Hasher::with(&key, Mode::KEYED_HASH);
-                for piece in input[..len].chunks(700) {
-                    hasher.take(kernel, piece);
-                }
-                hasher.root(kernel, &mut out);
-            });
-            assert_eq!(found, 0, "in pieces, {kernel:?} {len}");
+            for piece in [64, 700, 6200] {
+                let mut out = [0; 32];
+                let found = findings(|| {
+                    kernels::keyed_hash_by(kernel, &key, &input[..len], piece, &mut out);
+                });
+                assert_eq!(found, 0, "in pieces of {piece}, {kernel:?} {len}");
+                assert!(len == 0 || is_secret(&out), "{kernel:?}");
+            }
         }
         let ([one, two, ..], _) = input.as_chunks() else {
             unreachable!("long enough")

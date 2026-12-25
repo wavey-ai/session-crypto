@@ -498,6 +498,15 @@ pub fn keyed_hash(kernel: Kernel, key: &[u8; 32], input: &[u8], out: &mut [u8]) 
     crate::one_shot(kernel, key, Mode::KEYED_HASH, input, out);
 }
 
+/// The same with a [`crate::Hasher`], which gets `input` in pieces of `piece` bytes.
+pub fn keyed_hash_by(kernel: Kernel, key: &[u8; 32], input: &[u8], piece: usize, out: &mut [u8]) {
+    let mut hasher = crate::Hasher::keyed(key);
+    for piece in input.chunks(piece) {
+        hasher.update_with(kernel, piece);
+    }
+    hasher.finalize_with(kernel, out);
+}
+
 /// The same for [`crate::DeriveKey::derive_two`], with the key that is made of the context.
 pub fn derive_two(kernel: Kernel, key: &[u8; 32], material: [&[u8; 64]; 2], keys: [&mut Cv; 2]) {
     crate::two(kernel, key, material, keys);

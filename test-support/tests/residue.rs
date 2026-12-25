@@ -78,3 +78,35 @@ fn what_a_function_further_down_has_wiped_counts() {
     });
     assert!(one.is_some_and(|n| n > 2500), "{one:?}");
 }
+
+/// Whether a function has wiped its own part of the stack, above what another has wiped.
+#[test]
+fn says_how_much_is_wiped_in_all() {
+    #[inline(never)]
+    fn fill<const N: usize>(with: u8) {
+        black_box([with; N]);
+    }
+    #[inline(never)]
+    fn hash() {
+        fill::<1500>(7);
+        fill::<2000>(0);
+    }
+    /// Has 600 bytes of its own, and calls something that wipes what it needed.
+    #[inline(never)]
+    fn compare() {
+        let mut room = black_box([7u8; 600]);
+        hash();
+        black_box(&mut room);
+    }
+    let both = residue::wiped_in_all(500, || {
+        compare();
+        fill::<1000>(0);
+    });
+    assert!(both.is_some_and(|n| n > 2600), "{both:?}");
+    let other_only = residue::wiped_in_all(500, || {
+        compare();
+        fill::<100>(0);
+    });
+    assert!(other_only.is_some_and(|n| n < 2200), "{other_only:?}");
+    assert!(residue::wiped_in_all(500, || fill::<1500>(7)).is_none());
+}

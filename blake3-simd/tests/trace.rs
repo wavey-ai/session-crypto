@@ -21,7 +21,7 @@ fn main() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux {
-    use blake3_simd::kernels::{derive_two, keyed_hash, Kernel};
+    use blake3_simd::kernels::{derive_two, keyed_hash, keyed_hash_by, Kernel};
     use blake3_simd::{DeriveKey, Hasher};
     use std::hint::black_box;
     use std::process::Command;
@@ -35,6 +35,8 @@ mod linux {
     /// as each kernel takes at once, and some more.
     const LENGTHS: [usize; 11] = [0, 47, 59, 64, 512, 1024, 1300, 2336, 4096, 7000, 21_000];
     const LONGEST: usize = 21_000;
+    /// For a `Hasher`: whole chunks to be taken side by side, and parts before and after them.
+    const PIECE: usize = 6200;
 
     /// A key, and an input after it.
     fn secret(number: usize) -> Vec<u8> {
@@ -66,6 +68,11 @@ mod linux {
                         });
                     }
                 }
+            }
+            if name == format!("{kernel:?}, 21000 bytes by {PIECE}") {
+                return Box::new(move |key, input, out| {
+                    keyed_hash_by(kernel, key, &input[..LONGEST], PIECE, &mut out[..32]);
+                });
             }
             if name == format!("{kernel:?}, two keys at once") {
                 return Box::new(move |key, input, out| {
@@ -191,6 +198,7 @@ mod linux {
                 names.push(format!("{kernel:?}, {len} bytes, 32 of output"));
             }
             names.push(format!("{kernel:?}, 2336 bytes, 100 of output"));
+            names.push(format!("{kernel:?}, 21000 bytes by {PIECE}"));
             names.push(format!("{kernel:?}, two keys at once"));
         }
         let (mut failed, mut steps) = (false, 0);

@@ -69,9 +69,10 @@ What a call does with its input:
 - Two chunks of which the second is short: one after the other, where a chain is in general
   registers and that is faster.
 - `derive_parts` copies parts of up to 4096 bytes together, which costs much less than it saves.
-- `Hasher::update` takes chunks side by side if a piece has whole ones. Small pieces are
-  hashed block by block.
-- Output of more than 64 bytes is made block by block, not side by side.
+- `Hasher::update` takes chunks side by side if a piece has whole ones, up to 64 at a time. Small
+  pieces are hashed block by block, and so is what comes after the last whole chunk.
+- Output of more than 64 bytes is made block by block, not side by side: see the last table under
+  "Speed" for what that costs.
 
 ## Secrets
 
@@ -81,9 +82,9 @@ What a call does with its input:
   forced, with the key and the input marked as secret: `tests/memcheck.rs`, and a test of every kernel
   in the library. valgrind 3.25 has no AVX-512.
 - `tests/trace.rs` runs the compiled code one instruction after the other with four secrets,
-  AVX-512 included: 80 operations on Zen 5 and 54 on Zen 3 took the same way and the same addresses.
-- Stack: every function overwrites what it needed when it is done: 1 kB after a chain and
-  after `derive_two`, 2 to 18 kB after more. A build for size needs up to twice as much as one for
+  AVX-512 included: 86 operations on Zen 5 and 58 on Zen 3 took the same way and the same addresses.
+- Stack: every function overwrites what it needed when it is done: 1 kB after a chain, after
+  `derive_two` and after a small piece for a `Hasher`, 2 to 18 kB after more. A build for size needs up to twice as much as one for
   speed, and that is what is wiped.
 - Registers: every kernel ends with zeroes in all registers that it need not restore, `x18` of
   AArch64 Linux included. The C library's `memcpy` leaves data in the vector registers from 16 on
@@ -91,7 +92,8 @@ What a call does with its input:
   What the *caller* had in the registers from 16 on, or in the upper parts of the others, is still
   there after a chain in general registers. A caller that wants them empty has to say so itself.
 - `tests/residue.rs` looks for what differs on the stack and in the registers after the same call
-  with two secrets, and whether a call went deeper than it wipes. It finds nothing in release
+  with two secrets, and whether a call went deeper than it wipes. That includes a `Hasher` with a key
+  that is a secret, when it has just been made and when it has been dropped. It finds nothing in release
   builds with thin LTO, without LTO, with `opt-level` `s` and `z`, and for the machine's own processor
   with thin and with fat LTO, on Zen 3 and Zen 5; nor under qemu for AArch64 in the first four.
   It says nothing about other compilers or profiles: run it with yours.
@@ -129,7 +131,8 @@ Zen 5 (EPYC 9845), a machine of its own, a build for x86-64 with detection at ru
 | 16,384 | 8,070 [8,035, 8,166] | **7,721** [7,714, 7,782] | 18,280 [18,274, 18,351] |
 | 65,536 | 29,223 [29,153, 29,313] | **27,689** [27,649, 28,090] | 79,426 [79,320, 80,111] |
 
-**From 4,096 bytes on the crate `blake3` is faster on Zen 5**, by 3% to 6%. Two ways to catch up
+**From 4,096 bytes on the crate `blake3` is faster on Zen 5**, by 3% to 6%, and by 4% at 2,048 bytes:
+see the last table. Two ways to catch up
 with its assembly for 16 chunks gained less than 1% and were left out: loading the next block between
 the rounds, and keeping the message in registers.
 
@@ -154,7 +157,38 @@ which the ranges show.
 A single chain cannot be much faster there: 28 times eight instructions, each of which has to wait
 for the one before, are the 224 cycles that a block takes in both. **From 4,096 bytes on the crate
 `blake3` is faster**, by 5%, and by 14% to 15% from 16 kB, with 8% to 9% fewer instructions: the
-compiler moves more of the 16 words of the state to and from memory than its assembly does.
+compiler moves more of the 16 words of the state to and from memory than its assembly does. **It is
+also faster from 65 to 192 bytes**, by 5% at 128 and 2% at 192, for no input at all, by 2%, and at
+2,048 bytes, by 5%. At 256 bytes the two are level.
+
+Other lengths, longer output, and a `Hasher` that is made with a key, fed, asked for 32 bytes and
+dropped. This is from another program than the tables above and without Blood; 15 rounds on Zen 5
+(the same kind of machine of its own) and 16 on Zen 3 (shared, but quiet), medians. What is faster
+in the crate `blake3` is in bold.
+
+| Bytes | Zen 5: blake3-simd | blake3 | Zen 3: blake3-simd | blake3 |
+|---|---:|---:|---:|---:|
+| `keyed_hash` of 92 | 466 | 634 | 503 | **482** |
+| `keyed_hash` of 128 | 464 | 627 | 495 | **469** |
+| `keyed_hash` of 2,047 | 5,980 | 11,228 | 4,095 | 7,677 |
+| `keyed_hash` of 2,048 | 5,966 | **5,758** | 4,088 | **3,910** |
+| `keyed_hash` of 2,049 | 6,243 | 6,456 | 4,431 | 4,477 |
+| 1,024 bytes of output from 47 | 4,135 | **533** | 3,608 | **3,568** |
+| `Hasher`, 47 in one piece | 300 | 414 | 336 | **323** |
+| `Hasher`, 512 by 64 | 2,203 | 2,842 | 2,330 | **1,973** |
+| `Hasher`, 2,336 by 64 | 10,784 | 13,494 | 11,344 | **9,432** |
+| `Hasher`, 2,336 in one piece | 7,526 | 7,725 | 5,629 | **5,411** |
+| `Hasher`, 4,096 in one piece | 6,601 | **6,366** | 5,244 | **4,912** |
+| `Hasher`, 8,192 in one piece | 7,637 | **7,331** | 8,136 | **6,740** |
+| `Hasher`, 16,384 by 1,024 | 59,442 | 91,733 | 62,621 | 63,879 |
+| `Hasher`, 16,384 in one piece | 8,766 | **8,031** | 15,026 | **12,956** |
+| `Hasher`, 65,536 in one piece | 30,158 | **28,222** | 56,531 | **49,858** |
+
+- **For large pieces of input the crate `blake3` is faster**, on Zen 5 by 4% to 9%, on Zen 3 by 4% to
+  21%; on Zen 3 also for small ones, by up to 20%. Every `update` ends with the wiping of the stack and
+  the registers, which `blake3` does not do. That costs the most where there is least to hash.
+- **Long output takes 7.8 times as long as in `blake3` on Zen 5**, which makes 16 blocks of it at once.
+  On Zen 3 it is level.
 
 Not measured: AArch64. The NEON kernel was run under qemu, which shows that it is right and
 nothing about its speed. Processors of Intel, and Zen 4 and Zen 6, were not measured either.
@@ -168,18 +202,19 @@ nothing about its speed. Processors of Intel, and Zen 4 and Zen 6, were not meas
 - A second implementation, `src/tests/reference.rs`, written for this from the paper, simple and slow:
   every length around the limits of blocks, chunks and the tree, with every kernel forced, every
   number of lanes that a kernel may be given, output of any length, blocks of output far behind,
-  input in pieces of random sizes.
-- The crate `blake3` 1.8.2, in a throw-away program outside of this repository: every length up to
+  input in pieces of random sizes, and in two that begin and end around every chunk up to 70.
+- The crate `blake3` 1.8.9, in a throw-away program outside of this repository: every length up to
   20,000 bytes, the bytes around each chunk limit up to 300 chunks, and 1,500 random lengths up to
-  2 MB, with random keys and inputs, every kernel, and all the functions above; six seeds each on
-  Zen 3 and Zen 5. No difference.
-- That the kernel which should be used is the one that is.
+  2 MB, with random keys and inputs, every kernel, all the functions above, and pieces of many
+  sizes with the hash asked for after each; six seeds each on Zen 3 and Zen 5. No difference.
+- That the kernel which should be used is the one that is. Which of the two with AVX-512 it should
+  be, the test takes from what Linux says about the processor.
 - Constant time and what is left behind: see "Secrets".
 - The tests for AArch64 under qemu, in four profiles.
 
 ## What was not done
 
-- No audit, no formal proof, no review by anybody else.
+- No audit and no formal proof.
 - No kernel in assembly, and no SSE2 or AVX without AVX2: such processors run the scalar or
   the SSE4.1 kernel.
 - No measurement on AArch64, see above. NEON for a chain was not tried: the crate `blake3` has none

@@ -182,25 +182,30 @@ fn many_chunks(kernel: Kernel, key: &Cv, mode: Mode, input: &[u8], out: &mut [u8
 
 /// The output for the parts of `input`, one behind the other.
 fn parts(key: &Cv, mode: Mode, input: &[&[u8]], out: &mut [u8]) {
-    let len: usize = input.iter().map(|part| part.len()).sum();
-    if len <= FEW * CHUNK_LEN {
+    {
         // To copy them costs much less than side by side saves.
         let mut all = Gathered {
             bytes: [const { MaybeUninit::uninit() }; FEW * CHUNK_LEN],
             len: 0,
         };
-        for part in input {
-            all.add(part);
+        if input.iter().all(|part| all.add(part)) {
+            one_shot(Kernel::detected(), key, mode, all.bytes(), out);
+        } else {
+            long_parts(key, mode, input, out);
         }
-        one_shot(Kernel::detected(), key, mode, all.bytes(), out);
-    } else {
-        let mut hasher = Hasher::with(key, mode);
-        for part in input {
-            hasher.update(part);
-        }
-        hasher.finalize(out);
     }
     wipe_registers();
+}
+
+/// The same for more than [`FEW`] chunks. By itself, so that [`parts`] need not make room on
+/// the stack for a [`Hasher`].
+#[inline(never)]
+fn long_parts(key: &Cv, mode: Mode, input: &[&[u8]], out: &mut [u8]) {
+    let mut hasher = Hasher::with(key, mode);
+    for part in input {
+        hasher.update(part);
+    }
+    hasher.finalize(out);
 }
 
 /// A few chunks of input in one piece. What has been written is wiped, and no more.
@@ -210,9 +215,12 @@ struct Gathered {
 }
 
 impl Gathered {
+    /// Whether there was room for `part`.
     #[inline]
-    fn add(&mut self, part: &[u8]) {
-        let room = &mut self.bytes[self.len..][..part.len()];
+    fn add(&mut self, part: &[u8]) -> bool {
+        let Some(room) = self.bytes[self.len..].get_mut(..part.len()) else {
+            return false;
+        };
         // SAFETY: there is room for as many bytes, and it is not where `part` is.
         unsafe {
             room.as_mut_ptr()
@@ -220,6 +228,7 @@ impl Gathered {
                 .copy_from_nonoverlapping(part.as_ptr(), part.len())
         };
         self.len += part.len();
+        true
     }
 
     #[inline]

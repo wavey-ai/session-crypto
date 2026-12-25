@@ -76,10 +76,10 @@ impl Report {
     /// the stack nor in a register.
     fn nothing_left(&mut self, what: &str, mut call: impl FnMut(&Secret)) {
         let secrets = secrets();
-        // The standard library asks the processor what it can do once in a process, and leaves
-        // the answers on the stack: a difference between the first call and the second, but
-        // not one of the secrets.
-        black_box(Kernel::available());
+        // The standard library asks the processor what it can do once in a process, and so does
+        // this crate, for which it allocates memory. Both leave something on the stack: a
+        // difference between the first call and the second, but not one of the secrets.
+        black_box((Kernel::available(), Kernel::detected()));
         // To put a secret where the call finds it leaves the end of it in registers.
         let mut call = |secret: &Secret| {
             wipe_registers();
@@ -217,8 +217,8 @@ fn hashers() {
     let mut out = [0; 100];
     // On the heap, or it would be found itself.
     let mut hasher = Box::new(Hasher::new());
-    for piece in [1, 33, 64, 700, 1024, 5000, LONGEST] {
-        for len in [40, 64, 1024, 1025, 9000, LONGEST] {
+    for piece in [1, 33, 64, 700, 1024, 2048, 4096, 5000, LONGEST] {
+        for len in [40, 64, 1024, 1025, 4096, 9000, LONGEST] {
             let times = len / piece;
             if times > 300 || piece > len {
                 continue;
@@ -242,9 +242,16 @@ fn hashers() {
         }
     }
     let secret = secrets()[0];
+    // The call before the first one that is looked at has put a chunk into the hasher, but for
+    // the 65 bytes, of which all calls together are less than one.
     for (piece, wiped) in [
-        (65, 2048 - 128),
+        (65, 1024 - 128),
         (1024, 2048 - 128),
+        (1025, 5120 - 256),
+        (4096, 5120 - 256),
+        (4097, 10_240 - 256),
+        (16_384, 10_240 - 256),
+        (16_385, 18_432 - 256),
         (LONGEST, 18_432 - 256),
     ] {
         let mut hasher = Box::new(Hasher::keyed(&secret.key));
@@ -252,20 +259,53 @@ fn hashers() {
             hasher.update(&secret.input[..piece]);
         });
     }
-    let mut hasher = Box::new(Hasher::keyed(&secret.key));
-    hasher.update(&secret.input);
-    for wanted in [32, 100] {
-        report.wiped_all(&format!("finalize, {wanted}"), 2048 - 128, || {
+    for (len, wanted, wiped) in [
+        (1024, 32, 1024 - 128),
+        (1024, 100, 2048 - 128),
+        (2048, 32, 2048 - 128),
+        (LONGEST, 32, 2048 - 128),
+        (LONGEST, 100, 2048 - 128),
+    ] {
+        let mut hasher = Box::new(Hasher::keyed(&secret.key));
+        hasher.update(&secret.input[..len]);
+        report.wiped_all(&format!("finalize after {len}, {wanted}"), wiped, || {
             hasher.finalize(&mut out[..wanted]);
         });
     }
-    // One in the frame of the caller. It is wiped when it is dropped.
-    for len in [40, 1024, 1025, 9000, LONGEST] {
+}
+
+/// A hasher in the frame of the caller, with a key that is a secret. It is wiped when it is
+/// dropped; and nobody but it has the key, neither when it has been made nor at the end.
+#[test]
+fn hashers_with_a_key() {
+    let mut report = Report::default();
+    let mut out = [0; 32];
+    report.nothing_left("Hasher::keyed, dropped", |s| {
+        black_box(&Hasher::keyed(&s.key));
+    });
+    for len in [0, 40, 1024, 1025, 2048, 4096, 9000, LONGEST] {
+        report.nothing_left(&format!("a keyed hasher for {len}, dropped"), |s| {
+            let mut hasher = Hasher::keyed(&s.key);
+            hasher.update(&s.input[..len]);
+            hasher.finalize(&mut out);
+        });
         report.nothing_left(&format!("a hasher for {len}, dropped"), |s| {
             let mut hasher = CONTEXT.hasher();
             hasher.update(&s.input[..len]);
             hasher.finalize(&mut out);
         });
+    }
+    for kernel in Kernel::available() {
+        for len in LENGTHS {
+            for piece in [64, 1000, 1024, 3072, 4096, 16_384, LONGEST] {
+                if len / piece > 80 || (piece > len && piece != LONGEST) {
+                    continue;
+                }
+                report.nothing_left(&format!("{kernel:?}, {len} by {piece}"), |s| {
+                    kernels::keyed_hash_by(kernel, &s.key, &s.input[..len], piece, &mut out);
+                });
+            }
+        }
     }
 }
 

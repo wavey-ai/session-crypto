@@ -116,6 +116,47 @@ pub(crate) struct Nodes<const N: usize>([Cv; N]);
 impl<const N: usize> Nodes<N> {
     /// A constant, so that no build makes it somewhere else on the stack first.
     pub(crate) const EMPTY: Self = Self([[0; 32]; N]);
+
+    #[inline]
+    pub(crate) fn halves(&mut self) -> (&mut [Cv], &mut [Cv]) {
+        self.0.split_at_mut(N / 2)
+    }
+}
+
+/// The nodes of the chunks of `input`, one for each entry of `out`. `counter` is the number
+/// of the first.
+#[inline]
+pub(crate) fn chunks(
+    kernel: Kernel,
+    key: &Cv,
+    mode: Mode,
+    input: &[u8],
+    counter: u64,
+    out: &mut [Cv],
+) {
+    let (steps, flags) = (CHUNK_LEN / BLOCK_LEN, chunk_flags(mode, true, true));
+    level(kernel, key, input, steps, Some(counter), flags, out);
+}
+
+/// From the `nodes` of one level, a power of two of them, up the tree to `tops`, one or two;
+/// or as they are, if there are no more. `room` is for as many as there are.
+#[inline]
+pub(crate) fn subtree<'a>(
+    kernel: Kernel,
+    key: &Cv,
+    mode: Mode,
+    mut nodes: &'a [Cv],
+    tops: usize,
+    mut room: &'a mut [Cv],
+) -> &'a [Cv] {
+    debug_assert!(nodes.len().is_power_of_two());
+    while nodes.len() > tops {
+        let (parents, later) = room.split_at_mut(nodes.len() / 2);
+        let flags = parent_flags(mode);
+        level(kernel, key, nodes.as_flattened(), 1, None, flags, parents);
+        (nodes, room) = (parents, later);
+    }
+    nodes
 }
 
 /// The two nodes below the top of the tree over the chunks of `input`, of which there are
@@ -134,16 +175,7 @@ pub(crate) fn below_top<'a, const N: usize>(
 ) -> &'a [Cv; 2] {
     let mut count = input.len().div_ceil(CHUNK_LEN);
     assert!(1 < count && count <= N / 2);
-    let flags = chunk_flags(mode, true, true);
-    level(
-        kernel,
-        key,
-        input,
-        CHUNK_LEN / BLOCK_LEN,
-        Some(counter),
-        flags,
-        &mut nodes.0[..count],
-    );
+    chunks(kernel, key, mode, input, counter, &mut nodes.0[..count]);
     let mut nodes = &mut nodes.0[..];
     while count > 2 {
         let (children, parents) = nodes.split_at_mut(count);
