@@ -166,8 +166,10 @@ pub(crate) fn run<B: Backend, P: Plan, const W: usize>(
         state.permute();
         is_new = false;
         b.separate(state.words(), &mut bytes);
-        for (lane, bytes) in lanes.iter_mut().zip(bytes.iter()) {
+        // Not `zip`, which in a build for size divides to know how long it is.
+        for (l, lane) in lanes.iter_mut().enumerate() {
             let Some((job, count)) = lane else { continue };
+            let bytes = &bytes[l];
             if let Job::Entry(i, j) = *job {
                 *count = b.sample(bytes, plan.entry(i, j), *count);
                 if *count < 256 {

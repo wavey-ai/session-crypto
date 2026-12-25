@@ -262,8 +262,8 @@ fn sample(_: Avx2, block: &[u8; BLOCK], to: &mut Poly, mut count: usize) -> usiz
     // know the place of: then each step of a single loop waits for the one before (Zen 3
     // took three times as long).
     let mut x = [_mm256_setzero_si256(); 7];
-    for (x, bytes) in x.iter_mut().zip(block.as_chunks().0) {
-        *x = twelve_bits(bytes);
+    for (i, x) in x.iter_mut().enumerate() {
+        *x = twelve_bits(&block.as_chunks().0[i]);
     }
     let sets = |a, b| {
         let q = _mm256_set1_epi16(Q);

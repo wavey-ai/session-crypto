@@ -432,8 +432,8 @@ pub(crate) fn decapsulate<B: Backend>(
     let (c1, c2) = ciphertext.split_at(320 * K);
     let Noise { e1: u, e2: v, .. } = &mut room.again.noise;
     let w = &mut room.again.w;
-    for (u, c1) in u.iter_mut().zip(c1.as_chunks::<320>().0) {
-        b.decompress_10(c1, u);
+    for (i, u) in u.iter_mut().enumerate() {
+        b.decompress_10(&c1.as_chunks().0[i], u);
         b.ntt(u);
     }
     b.dot(u.each_ref(), &private.s, w);

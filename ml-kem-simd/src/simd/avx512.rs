@@ -273,10 +273,10 @@ fn sample(_: Avx512, block: &[u8; BLOCK], to: &mut Poly, mut count: usize) -> us
     let q = _mm512_set1_epi16(Q);
     // The sets first: see `avx2.rs`.
     let mut kept = [(_mm512_setzero_si512(), 0); 4];
-    for (i, (kept, bytes)) in kept.iter_mut().zip(block.as_chunks::<48>().0).enumerate() {
+    for (i, kept) in kept.iter_mut().enumerate() {
         // Of the last 48 bytes, 24 are of the block: 16 numbers.
         let candidates = if i == 3 { 0xFFFF } else { u32::MAX };
-        let x = twelve_bits(load_bytes(bytes));
+        let x = twelve_bits(load_bytes::<48>(&block.as_chunks().0[i]));
         let set = _mm512_mask_cmplt_epi16_mask(candidates, x, q);
         *kept = (_mm512_maskz_compress_epi16(set, x), set.count_ones());
     }
