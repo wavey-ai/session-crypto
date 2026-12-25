@@ -1,0 +1,39 @@
+#!/bin/bash
+# Everything that has to hold before a commit, for the whole workspace or for the
+# crates that are named. For a build machine: it builds several times.
+#
+#   tools/check.sh [crate...]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ $# = 0 ]; then
+  set -- secret-bytes keccak-simd ml-kem-simd x25519-simd aes-gcm-simd ml-dsa-simd slh-dsa-simd test-support
+fi
+packages=(); for c in "$@"; do packages+=(--package "$c"); done
+step() { echo "== $*"; "$@"; }
+
+echo "== nothing from outside the workspace, no build script, no macro crate"
+[ "$(grep -c '^source = ' Cargo.lock)" = 0 ]
+! find . -path ./target -prune -o -name build.rs -print | grep .
+! grep -n 'proc-macro' */Cargo.toml
+
+step cargo fmt --all --check
+step cargo clippy --quiet "${packages[@]}" --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" step cargo doc --quiet --no-deps "${packages[@]}"
+step cargo test --quiet "${packages[@]}"
+step cargo test --quiet --release "${packages[@]}"
+if rustup toolchain list | grep -q '^1\.92\.0'; then
+  CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/msrv step cargo +1.92.0 check --quiet "${packages[@]}"
+else
+  echo "== SKIPPED: Rust 1.92 is not installed here"
+fi
+for c in "$@"; do
+  step tools/no_division.sh "$c"
+  if [ ! -e "$c/tests/memcheck.rs" ]; then
+    echo "== $c has no tests/memcheck.rs"
+  elif command -v valgrind > /dev/null; then
+    step tools/memcheck.sh "$c" 2> >(tail -n 3 >&2)
+  else
+    echo "== SKIPPED: no valgrind here"
+  fi
+done
+echo "== all done"

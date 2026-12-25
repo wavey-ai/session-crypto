@@ -1,0 +1,183 @@
+//! `N` inputs of equal length at once.
+
+use crate::{State, SHA3, SHA3_256_RATE, SHA3_512_RATE, SHAKE, SHAKE128_RATE, SHAKE256_RATE};
+
+/// Absorbs `N` messages, each `first` and then its own of `last`, with the
+/// padding, and leaves the states before the permutation that gives output.
+#[inline]
+fn absorb<const RATE: usize, const N: usize>(
+    state: &mut State<N>,
+    first: [&[u8]; N],
+    last: [&[u8]; N],
+    domain: u8,
+) {
+    let (first_len, last_len) = (first[0].len(), last[0].len());
+    state.clear();
+    let mut used = 0;
+    for (parts, len) in [(first, first_len), (last, last_len)] {
+        let mut done = 0;
+        while len - done >= RATE - used {
+            let end = done + RATE - used;
+            for (j, part) in parts.iter().enumerate() {
+                state.xor(j, used, &part[done..end]);
+            }
+            state.permute();
+            (done, used) = (end, 0);
+        }
+        for (j, part) in parts.iter().enumerate() {
+            state.xor(j, used, &part[done..len]);
+        }
+        used += len - done;
+    }
+    for j in 0..N {
+        state.pad::<RATE>(j, used, domain);
+    }
+}
+
+/// `N` streams of an extendable-output function that run in step:
+/// [`Shake128Batch`] or [`Shake256Batch`].
+///
+/// `N` is how many are needed, from 1: 3 entries of a matrix are a batch of 3, 7
+/// polynomials of noise one of 7. Up to about 8 a batch gets better the larger it
+/// is; more is no better than two batches, and takes 200 bytes each.
+///
+/// The lengths of the input and of the output are the same for all streams, and
+/// part of the types.
+pub struct XofBatch<const RATE: usize, const N: usize> {
+    state: State<N>,
+    /// Bytes of the current block that have been read; the rate if there is no
+    /// block yet.
+    used: usize,
+}
+
+/// SHAKE128 of `N` inputs.
+pub type Shake128Batch<const N: usize> = XofBatch<SHAKE128_RATE, N>;
+/// SHAKE256 of `N` inputs.
+pub type Shake256Batch<const N: usize> = XofBatch<SHAKE256_RATE, N>;
+
+impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
+    /// Bytes of output, of each stream, for each permutation. Squeezing whole
+    /// blocks is cheapest.
+    pub const RATE: usize = RATE;
+
+    /// Streams that have not been started.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        const { assert!(RATE == SHAKE128_RATE || RATE == SHAKE256_RATE) };
+        Self {
+            state: State::new(),
+            used: usize::MAX,
+        }
+    }
+
+    /// Starts anew: stream `j` is the output for `inputs[j]`.
+    #[inline]
+    pub fn start<const L: usize>(&mut self, inputs: [&[u8; L]; N]) {
+        let inputs = inputs.map(|i| &i[..]);
+        absorb::<RATE, N>(&mut self.state, inputs, [&[]; N], SHAKE);
+        self.used = RATE;
+    }
+
+    /// Starts anew: stream `j` is the output for `seed` followed by `last[j]`. The
+    /// seed is read once, and there are no copies of it to be wiped.
+    #[inline]
+    pub fn start_seeded<const L: usize, const T: usize>(
+        &mut self,
+        seed: &[u8; L],
+        last: &[[u8; T]; N],
+    ) {
+        let last = last.each_ref().map(|l| &l[..]);
+        absorb::<RATE, N>(&mut self.state, [seed; N], last, SHAKE);
+        self.used = RATE;
+    }
+
+    /// The next `M` bytes of each stream. The output does not depend on how it is
+    /// divided.
+    ///
+    /// For `out: [[u8; M]; N]`, pass `out.each_mut()`.
+    ///
+    /// # Panics
+    ///
+    /// If the streams have not been started.
+    #[inline]
+    pub fn squeeze<const M: usize>(&mut self, mut out: [&mut [u8; M]; N]) {
+        assert!(self.used <= RATE, "squeeze before start");
+        let mut done = 0;
+        while done < M {
+            if self.used == RATE {
+                self.state.permute();
+                self.used = 0;
+            }
+            let len = (M - done).min(RATE - self.used);
+            for (j, out) in out.iter_mut().enumerate() {
+                self.state.read(j, self.used, &mut out[done..done + len]);
+            }
+            self.used += len;
+            done += len;
+        }
+    }
+}
+
+impl<const RATE: usize, const N: usize> Default for XofBatch<RATE, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Does not say what was absorbed.
+impl<const RATE: usize, const N: usize> core::fmt::Debug for XofBatch<RATE, N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "XofBatch<{RATE}, {N}>(..)")
+    }
+}
+
+#[inline]
+fn hash<const RATE: usize, const N: usize, const L: usize, const LEN: usize>(
+    inputs: [&[u8; L]; N],
+    mut out: [&mut [u8; LEN]; N],
+) {
+    let mut state = State::<N>::new();
+    let inputs = inputs.map(|i| &i[..]);
+    absorb::<RATE, N>(&mut state, inputs, [&[]; N], SHA3);
+    state.permute();
+    for (j, out) in out.iter_mut().enumerate() {
+        state.read(j, 0, *out);
+    }
+}
+
+/// SHA3-256 of each input.
+pub fn sha3_256_batch<const N: usize, const L: usize>(
+    inputs: [&[u8; L]; N],
+    out: [&mut [u8; 32]; N],
+) {
+    hash::<SHA3_256_RATE, N, L, 32>(inputs, out);
+}
+
+/// SHA3-512 of each input.
+pub fn sha3_512_batch<const N: usize, const L: usize>(
+    inputs: [&[u8; L]; N],
+    out: [&mut [u8; 64]; N],
+) {
+    hash::<SHA3_512_RATE, N, L, 64>(inputs, out);
+}
+
+/// The first `M` bytes of SHAKE128 of each input.
+pub fn shake128_batch<const N: usize, const L: usize, const M: usize>(
+    inputs: [&[u8; L]; N],
+    out: [&mut [u8; M]; N],
+) {
+    let mut streams = Shake128Batch::<N>::new();
+    streams.start(inputs);
+    streams.squeeze(out);
+}
+
+/// The first `M` bytes of SHAKE256 of each input.
+pub fn shake256_batch<const N: usize, const L: usize, const M: usize>(
+    inputs: [&[u8; L]; N],
+    out: [&mut [u8; M]; N],
+) {
+    let mut streams = Shake256Batch::<N>::new();
+    streams.start(inputs);
+    streams.squeeze(out);
+}
