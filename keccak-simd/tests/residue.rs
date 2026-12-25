@@ -147,10 +147,12 @@ impl Drop for Report {
 }
 
 /// A little less than is wiped after permutations of several states, after those of one,
-/// and after copying only: what comes after the wipe writes over the upper end again.
+/// and after copying only, for several and for one: what comes after the wipe writes over
+/// the upper end again.
 const AFTER_BATCH: usize = 4096 - 512;
 const AFTER_ONE: usize = 2048 - 512;
 const AFTER_COPYING: usize = 1024 - 256;
+const AFTER_COPYING_ONE: usize = 256 - 128;
 
 #[test]
 fn one_input() {
@@ -211,6 +213,16 @@ fn one_input() {
     let mut xof = Shake128::new();
     xof.absorb(&secret);
     report.wiped_all("Shake128::squeeze", AFTER_ONE, || xof.squeeze(&mut long));
+    let short = &secret[..9];
+    report.wiped_all("Sha3_256::absorb, short", AFTER_COPYING_ONE, || {
+        hash.absorb(short);
+    });
+    // From the middle of a block, and all in the same one.
+    let mut xof = Shake128::new();
+    xof.squeeze(&mut long[..1]);
+    report.wiped_all("Shake128::squeeze, short", AFTER_COPYING_ONE, || {
+        xof.squeeze(&mut long[..9]);
+    });
     report.wiped_all("sha3_256", AFTER_ONE, || sha3_256(&[&secret], &mut a));
     report.wiped_all("shake256", AFTER_ONE, || shake256(&[&secret], &mut long));
 }
@@ -264,6 +276,13 @@ fn streams<const RATE: usize, const N: usize, const L: usize, const T: usize, co
     if N > 1 {
         report.wiped_all(&what("squeeze"), AFTER_BATCH, || {
             batch.squeeze([[0; RATE]; N].each_mut());
+        });
+        // From the middle of a block, and all in the same one.
+        let mut few = Box::new([[0; 9]; N]);
+        batch.start([&[1]; N]);
+        batch.squeeze([[0; 3]; N].each_mut());
+        report.wiped_all(&what("squeeze, short"), AFTER_COPYING, || {
+            batch.squeeze(few.each_mut());
         });
     }
 }
@@ -337,6 +356,16 @@ fn state<const N: usize>(report: &mut Report) {
             }
         }
         state.permute();
+    });
+    let (secret, last) = (secrets()[0], N - 1);
+    report.wiped_all(&format!("State<{N}>::xor"), AFTER_COPYING_ONE, || {
+        state.xor(last, 0, &secret[..200]);
+    });
+    report.wiped_all(&format!("State<{N}>::xor_last"), AFTER_COPYING_ONE, || {
+        state.xor_last::<136>(last, &secret[..135], 6);
+    });
+    report.wiped_all(&format!("State<{N}>::read"), AFTER_COPYING_ONE, || {
+        state.read(last, 0, &mut out[last]);
     });
     let wiped = [AFTER_ONE, AFTER_BATCH][usize::from(N > 1)];
     report.wiped_all(&format!("State<{N}>::permute"), wiped, || state.permute());
