@@ -59,8 +59,12 @@ unsafe impl secret_bytes::Plain for Store {}
 /// (`Imp::supported`), and with a [`Store`] that was set up by the same `Ops`.
 #[allow(clippy::type_complexity)]
 pub(crate) struct Ops {
-    /// Expands `key` into the store, which holds zeroes and is valid for writes.
+    /// Expands `key` into the store, which holds zeroes and is valid for writes,
+    /// and overwrites what it put on the stack before it returns.
     pub(crate) setup: unsafe fn(store: *mut Store, key: &[u8; 32]),
+    /// How many bytes at the start of the store `setup` may write: the field of
+    /// the union that the kernel uses. The rest keeps the zeroes it was given.
+    pub(crate) used: usize,
     /// Encrypts `len` bytes from `src` to `dst` and returns the tag. `src`
     /// must be valid for reads and `dst` for writes of `len` bytes, the two
     /// identical or disjoint, and the lengths within GCM's limits.
@@ -164,6 +168,7 @@ impl Kernel {
     pub fn all() -> impl Iterator<Item = Kernel> {
         KERNELS
             .iter()
+            .chain(soft::KERNELS.iter())
             .copied()
             .map(Kernel)
             .chain([Kernel::PORTABLE])

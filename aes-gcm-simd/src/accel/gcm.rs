@@ -115,7 +115,7 @@
 use crate::kernel::{bit_lengths, Nonce};
 
 /// AES-256: 14 rounds, 15 round keys.
-const ROUND_KEYS: usize = 15;
+pub(super) const ROUND_KEYS: usize = 15;
 
 /// Powers of `H` in a key's table: one per block of the widest chunk.
 pub(super) const POWERS: usize = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
@@ -218,6 +218,12 @@ pub(super) unsafe trait Backend {
 
     /// FIPS 197 `SubWord`: the AES S-box on each byte of `w`.
     unsafe fn sub_word(w: u32) -> u32;
+    /// The fifteen round keys of `key` (FIPS 197 §5.2).
+    #[inline(always)]
+    unsafe fn round_keys(key: &[u8; 32], rk: &mut [[u8; 16]; ROUND_KEYS]) {
+        // SAFETY: the caller's contract.
+        unsafe { round_keys_by_words::<Self>(key, rk) }
+    }
     /// Writes the table entry of `H^p` from `x = phi(H^p) * y`.
     unsafe fn x_store_power(k: &mut KeyData, p: usize, x: Self::X);
     /// Reads it back.
@@ -326,19 +332,20 @@ pub(super) unsafe trait Backend {
 // Key setup
 // ---------------------------------------------------------------------------
 
-/// Expands `key` into the round keys and the GHASH key powers, in place: the
-/// tables are only ever written where they stay. A `KeyData` returned by value
-/// would be copied from one stack frame to the next, and nothing wipes those
-/// copies.
+/// FIPS 197 §5.2 key expansion for Nk = 8, a word at a time with the backend's
+/// `SubWord`: what [`Backend::round_keys`] does unless the backend has a way of
+/// its own.
 ///
 /// # Safety
 ///
 /// The CPU must support backend `B` (see [`Backend`]).
 #[inline(always)]
-pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
-    // FIPS 197 §5.2 key expansion for Nk = 8, on little-endian words: the
-    // first byte of a word is its low byte, so RotWord is a right rotation
-    // and Rcon lands in the low byte. `w` holds the last eight words, which
+pub(super) unsafe fn round_keys_by_words<B: Backend + ?Sized>(
+    key: &[u8; 32],
+    rk: &mut [[u8; 16]; ROUND_KEYS],
+) {
+    // On little-endian words: the first byte of a word is its low byte, so
+    // RotWord is a right rotation and Rcon lands in the low byte. `w` holds the last eight words, which
     // is as far back as the recurrence `w[i] = w[i - 8] ^ f(w[i - 1])` looks.
     let mut w = [0u32; 8];
     // Fixed-size chunks: `chunks_exact` has a division by its chunk size in
@@ -351,8 +358,8 @@ pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
             *dst = word.to_le_bytes();
         }
     };
-    store(&mut k.rk[0], &w[..4]);
-    store(&mut k.rk[1], &w[4..]);
+    store(&mut rk[0], &w[..4]);
+    store(&mut rk[1], &w[4..]);
     let mut rcon = 1u32;
     for r in 2..ROUND_KEYS {
         // Round keys come from the two halves in turn; the word before the
@@ -373,9 +380,23 @@ pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
         if new == 0 {
             rcon <<= 1;
         }
-        store(&mut k.rk[r], &w[new..new + 4]);
+        store(&mut rk[r], &w[new..new + 4]);
     }
     secret_bytes::wipe(&mut w);
+}
+
+/// Expands `key` into the round keys and the GHASH key powers, in place: the
+/// tables are only ever written where they stay. A `KeyData` returned by value
+/// would be copied from one stack frame to the next, and nothing wipes those
+/// copies.
+///
+/// # Safety
+///
+/// The CPU must support backend `B` (see [`Backend`]).
+#[inline(always)]
+pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
+    // SAFETY: the caller guarantees the backend's CPU features.
+    unsafe { B::round_keys(key, &mut k.rk) };
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         k.poly = [POLY, 0];

@@ -930,6 +930,7 @@ pub(crate) static KERNEL: Imp = Imp {
     },
     ops: Ops {
         setup,
+        used: size_of::<KeyData>(),
         seal,
         open,
         #[cfg(test)]
@@ -937,13 +938,25 @@ pub(crate) static KERNEL: Imp = Imp {
     },
 };
 
+/// `setup_here`, and nothing of it left on the stack.
+///
+/// # Safety
+///
+/// As `setup_here`.
+unsafe fn setup(store: *mut Store, key: &[u8; 32]) {
+    secret_bytes::with_clean_stack::<{ super::SETUP_STACK }, _>(|| {
+        // SAFETY: the caller's contract.
+        unsafe { setup_here(store, key) }
+    });
+}
+
 // The entry points, as the `kernel!` macro makes them for the other kernels.
 with_features! {
     /// # Safety
     ///
     /// The CPU must support this kernel's features; `store` is valid for writes
     /// of a whole `Store` and holds zeroes.
-    unsafe fn setup(store: *mut Store, key: &[u8; 32]) {
+    unsafe fn setup_here(store: *mut Store, key: &[u8; 32]) {
         // SAFETY: the features are enabled here and present per the caller's
         // contract; all zeroes is a valid `KeyData`, and the store is the
         // caller's alone.

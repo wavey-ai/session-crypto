@@ -56,6 +56,8 @@
     not(target_pointer_width = "64")
 ))]
 pub(crate) use narrow::{group, Powers};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use narrow::{reduce_sums, Lanes, Sums};
 #[cfg(not(any(
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
@@ -89,7 +91,7 @@ fn first_entry(h: u128) -> u128 {
 /// The reduced sum of the products of the halves of 128-bit operands: of the low
 /// halves, of the high ones, and of the sums of the two (Karatsuba).
 #[inline(always)]
-fn reduce_halves(lo: u128, mid: u128, hi: u128) -> u128 {
+pub(crate) fn reduce_halves(lo: u128, mid: u128, hi: u128) -> u128 {
     let mid = mid ^ lo ^ hi;
     reduce(hi ^ (mid >> 64), lo ^ (mid << 64))
 }
@@ -385,11 +387,12 @@ mod narrow {
     ))]
     use sse2::V as Native;
 
-    /// Two lanes of 64 bits.
-    pub(super) trait Lanes:
+    /// Lanes of 64 bits: two, or four with 256-bit vectors.
+    pub(crate) trait Lanes:
         Copy + BitXor<Output = Self> + BitAnd<Output = Self> + BitOr<Output = Self>
     {
-        fn new(a: u64, b: u64) -> Self;
+        /// `a` in every lane.
+        fn splat(a: u64) -> Self;
         /// The product of the low 32 bits of each lane.
         fn mul(self, other: Self) -> Self;
         /// Each lane shifted by 32 bits.
@@ -397,6 +400,11 @@ mod narrow {
         fn down(self) -> Self;
         /// XOR of the lanes.
         fn fold(self) -> u64;
+    }
+
+    /// Two lanes of 64 bits.
+    pub(super) trait Pair: Lanes {
+        fn new(a: u64, b: u64) -> Self;
         /// Two blocks as `phi`: the low halves, and the high ones.
         fn load(a: &[u8; 16], b: &[u8; 16]) -> [Self; 2];
     }
@@ -432,8 +440,8 @@ mod narrow {
 
     impl Lanes for Scalar {
         #[inline(always)]
-        fn new(a: u64, b: u64) -> Self {
-            Scalar([a, b])
+        fn splat(a: u64) -> Self {
+            Scalar([a, a])
         }
         #[inline(always)]
         fn mul(self, o: Self) -> Self {
@@ -452,6 +460,13 @@ mod narrow {
         fn fold(self) -> u64 {
             self.0[0] ^ self.0[1]
         }
+    }
+
+    impl Pair for Scalar {
+        #[inline(always)]
+        fn new(a: u64, b: u64) -> Self {
+            Scalar([a, b])
+        }
         #[inline(always)]
         fn load(a: &[u8; 16], b: &[u8; 16]) -> [Self; 2] {
             let [a, b] = [a, b].map(|x| u128::from_be_bytes(*x));
@@ -467,7 +482,7 @@ mod narrow {
         target_feature = "sse2"
     ))]
     mod sse2 {
-        use super::Lanes;
+        use super::{Lanes, Pair};
         #[cfg(target_arch = "x86")]
         use core::arch::x86::*;
         #[cfg(target_arch = "x86_64")]
@@ -507,9 +522,9 @@ mod narrow {
 
         impl Lanes for V {
             #[inline(always)]
-            fn new(a: u64, b: u64) -> Self {
+            fn splat(a: u64) -> Self {
                 // SAFETY: as above.
-                unsafe { V(_mm_set_epi64x(b as i64, a as i64)) }
+                unsafe { V(_mm_set1_epi64x(a as i64)) }
             }
             #[inline(always)]
             fn mul(self, o: Self) -> Self {
@@ -536,6 +551,14 @@ mod narrow {
                 }
                 x
             }
+        }
+
+        impl Pair for V {
+            #[inline(always)]
+            fn new(a: u64, b: u64) -> Self {
+                // SAFETY: as above.
+                unsafe { V(_mm_set_epi64x(b as i64, a as i64)) }
+            }
             #[inline(always)]
             fn load(a: &[u8; 16], b: &[u8; 16]) -> [Self; 2] {
                 // SAFETY: as above; each load is of the 16 bytes of a block.
@@ -561,7 +584,7 @@ mod narrow {
     /// The classes of `x`.
     #[inline(always)]
     fn classes<V: Lanes>(x: V) -> [V; 4] {
-        let class = |c| x & V::new(CLASS << c, CLASS << c);
+        let class = |c| x & V::splat(CLASS << c);
         [class(0), class(1), class(2), class(3)]
     }
 
@@ -572,17 +595,17 @@ mod narrow {
     /// A sum of *whole* products still has the right bits in the positions of its
     /// class: they are added with XOR, without a carry.
     #[derive(Clone, Copy)]
-    struct Sums<V>([[V; 4]; 3]);
+    pub(crate) struct Sums<V>([[V; 4]; 3]);
 
     impl<V: Lanes> Sums<V> {
         #[inline(always)]
-        fn new() -> Self {
-            Sums([[V::new(0, 0); 4]; 3])
+        pub(crate) fn new() -> Self {
+            Sums([[V::splat(0); 4]; 3])
         }
 
         /// Adds `x * y` in each lane.
         #[inline(always)]
-        fn add(&mut self, x: V, y: V) {
+        pub(crate) fn add(&mut self, x: V, y: V) {
             // (Not with `map`, of which the compiler makes calls on ARMv7.)
             let (x0, y0, sums) = (classes(x), classes(y), &mut self.0);
             let down = |v: &[V; 4]| [v[0].down(), v[1].down(), v[2].down(), v[3].down()];
@@ -594,15 +617,15 @@ mod narrow {
             add_products(&mut sums[2], &both(&x0, &x1), &both(&y0, &y1));
         }
 
-        /// The sum of the two lanes.
+        /// The sum of the lanes.
         #[inline(always)]
-        fn total(&self) -> u128 {
-            let (mut lo, mut hi) = (V::new(0, 0), V::new(0, 0));
+        pub(crate) fn total(&self) -> u128 {
+            let (mut lo, mut hi) = (V::splat(0), V::splat(0));
             let [low, high, both] = &self.0;
             for (c, ((&low, &high), &both)) in low.iter().zip(high).zip(both).enumerate() {
                 let mid = both ^ low ^ high;
                 // A shift by 32 bits moves each class to itself.
-                let mask = V::new(CLASS << c, CLASS << c);
+                let mask = V::splat(CLASS << c);
                 lo = lo | ((low ^ mid.up()) & mask);
                 hi = hi | ((high ^ mid.down()) & mask);
             }
@@ -625,7 +648,7 @@ mod narrow {
     /// sit in the same order in memory.
     #[derive(Clone, Copy)]
     #[repr(C)]
-    pub(crate) struct Powers([[u64; 8]; 3]);
+    pub(crate) struct Powers(pub(crate) [[u64; 8]; 3]);
 
     // SAFETY: numbers, of which all zeroes are a value, and which own nothing.
     unsafe impl secret_bytes::Plain for Powers {}
@@ -639,7 +662,7 @@ mod narrow {
                 let ([a, b], halves) = ([8 - p / 2, 8 - (p - p / 2)], &self.0);
                 let mut sums = [Sums::<Native>::new(); 3];
                 for (sums, half) in sums.iter_mut().zip(halves) {
-                    sums.add(Lanes::new(half[a], 0), Lanes::new(half[b], 0));
+                    sums.add(Pair::new(half[a], 0), Pair::new(half[b], 0));
                 }
                 let (lo, hi, mid) = (sums[0].total(), sums[1].total(), sums[2].total());
                 self.set(p, reduce_halves(lo, mid, hi));
@@ -662,7 +685,7 @@ mod narrow {
     }
 
     #[inline(always)]
-    pub(super) fn group_with<V: Lanes>(
+    pub(super) fn group_with<V: Pair>(
         powers: &Powers,
         y: u128,
         blocks: &[[u8; 16]; 8],
@@ -689,6 +712,13 @@ mod narrow {
             add_pair(&mut sums, lo, hi, powers, 8 - count + i);
             i += 2;
         }
+        reduce_sums(&sums)
+    }
+
+    /// The reduced product of the three sums of Karatsuba's: of the low halves,
+    /// of the high ones and of their sums.
+    #[inline(always)]
+    pub(crate) fn reduce_sums<V: Lanes>(sums: &[Sums<V>; 3]) -> u128 {
         let (lo, hi, mid) = (sums[0].total(), sums[1].total(), sums[2].total());
         reduce_halves(lo, mid, hi)
     }
@@ -696,14 +726,14 @@ mod narrow {
     /// Adds the products of two blocks, given as the low halves and the high ones,
     /// with entries `at` and `at + 1` of the table.
     #[inline(always)]
-    fn add_pair<V: Lanes>(sums: &mut [Sums<V>; 3], lo: V, hi: V, powers: &Powers, at: usize) {
+    fn add_pair<V: Pair>(sums: &mut [Sums<V>; 3], lo: V, hi: V, powers: &Powers, at: usize) {
         for ((sums, x), h) in sums.iter_mut().zip([lo, hi, lo ^ hi]).zip(&powers.0) {
             sums.add(x, V::new(h[at], h[at + 1]));
         }
     }
 
     #[cfg(test)]
-    pub(super) fn products<V: Lanes>(x: [u64; 2], y: [u64; 2]) -> u128 {
+    pub(super) fn products<V: Pair>(x: [u64; 2], y: [u64; 2]) -> u128 {
         let mut sums = Sums::<V>::new();
         sums.add(V::new(x[0], x[1]), V::new(y[0], y[1]));
         sums.total()

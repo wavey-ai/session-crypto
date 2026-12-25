@@ -560,6 +560,17 @@ fn kernels_on_this_cpu() {
             supported("vaes-vpclmulqdq-avx512"),
             vaes && has!("vpclmulqdq") && avx512
         );
+        // Those without AES instructions.
+        assert_eq!(
+            supported("bitsliced-avx2-pclmulqdq"),
+            has!("avx2") && has!("pclmulqdq")
+        );
+        assert_eq!(supported("bitsliced-avx2"), has!("avx2"));
+        assert_eq!(
+            supported("bitsliced-ssse3-pclmulqdq"),
+            has!("ssse3") && has!("pclmulqdq")
+        );
+        assert_eq!(supported("bitsliced-ssse3"), has!("ssse3"));
         // Automatic on the processors it was measured on, by the operating
         // system's account of which processor this is and not by ours. (In an
         // emulator the two differ: its CPU is not the machine's.)
@@ -686,6 +697,27 @@ fn selection_prefers_the_first_usable_automatic_kernel() {
             .eq(["vaes-vpclmulqdq-avx512", "vaes-vpclmulqdq-avx2"]),
         "the widest vectors come first"
     );
+    // The kernels without AES instructions come after all with them, and are
+    // chosen only on a processor without (or with a broken AES kernel).
+    let names: Vec<_> = Kernel::all().map(Kernel::name).collect();
+    let first_soft = names
+        .iter()
+        .position(|n| n.starts_with("bitsliced-") || *n == "portable")
+        .unwrap();
+    assert!(names[first_soft..]
+        .iter()
+        .all(|n| n.starts_with("bitsliced-") || *n == "portable"));
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(
+        names[first_soft..],
+        [
+            "bitsliced-avx2-pclmulqdq",
+            "bitsliced-avx2",
+            "bitsliced-ssse3-pclmulqdq",
+            "bitsliced-ssse3",
+            "portable"
+        ]
+    );
 }
 
 /// The way that `Kernel::selected` takes, with kernels that make mistakes.
@@ -711,6 +743,57 @@ fn selection_skips_a_kernel_that_fails_its_self_test() {
     // The index is the one that finds the kernel again.
     let (index, chosen) = Kernel::first_sound(Kernel::all());
     assert_eq!(Kernel::all().nth(index), Some(chosen));
+}
+
+/// Every kernel of this CPU, the ones without AES instructions included, is
+/// refused once one bit of its tags is wrong, and the next sound one is chosen.
+#[test]
+fn selection_skips_any_kernel_with_a_wrong_tag() {
+    /// Kernel `I` of `Kernel::all()`, but for one bit of the tag of a sealed
+    /// message.
+    ///
+    /// # Safety
+    ///
+    /// As `Ops::seal`; `store` is that of a key of kernel `I`.
+    unsafe fn seal<const I: usize>(
+        store: &Store,
+        nonce: Nonce,
+        aad: &[u8],
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+    ) -> [u8; 16] {
+        let kernel = Kernel::all().nth(I).unwrap();
+        // SAFETY: the caller's contract.
+        let mut tag = unsafe { (kernel.ops().seal)(store, nonce, aad, src, dst, len) };
+        tag[15] ^= 0x80;
+        tag
+    }
+    type Seal = unsafe fn(&Store, Nonce, &[u8], *const u8, *mut u8, usize) -> [u8; 16];
+    let wrong: [Seal; 10] = [
+        seal::<0>, seal::<1>, seal::<2>, seal::<3>, seal::<4>, seal::<5>, seal::<6>, seal::<7>,
+        seal::<8>, seal::<9>,
+    ];
+    assert!(Kernel::all().count() <= wrong.len());
+    let mut refused = 0;
+    for (kernel, seal) in Kernel::all().zip(wrong) {
+        if !kernel.is_supported() {
+            continue;
+        }
+        let bad = made_up(
+            true,
+            true,
+            Ops {
+                seal,
+                ..*kernel.ops()
+            },
+        );
+        assert!(!bad.self_test(), "{kernel}");
+        assert!(kernel.self_test(), "{kernel}");
+        assert_eq!(Kernel::first_sound([bad, kernel].into_iter()), (1, kernel));
+        refused += 1;
+    }
+    assert_eq!(refused, kernels().count());
 }
 
 /// If even the portable kernel computes something else, there is no kernel: not
@@ -1874,15 +1957,20 @@ mod guard {
         assert!(g.unreadable(2 * SPAN));
     }
 
-    /// `portable` verifies before it decrypts: it opens a forgery in memory that it
-    /// cannot write to, and neither this way nor into another buffer does it get
-    /// as far as the function that writes a plaintext.
+    /// `portable` and the other kernels without AES instructions verify before
+    /// they decrypt: each opens a forgery in memory that it cannot write to, and
+    /// neither this way nor into another buffer does it get as far as the
+    /// function that writes a plaintext.
     #[test]
-    fn portable_writes_nothing_before_the_tag_is_verified() {
-        let t = Target {
-            kernel: Kernel::PORTABLE,
-            key_len: 32,
-        };
+    fn bitsliced_kernels_write_nothing_before_the_tag_is_verified() {
+        let soft = targets()
+            .filter(|t| t.kernel == Kernel::PORTABLE || t.kernel.name().starts_with("bitsliced-"));
+        for t in soft {
+            writes_nothing_before_the_tag_is_verified(t);
+        }
+    }
+
+    fn writes_nothing_before_the_tag_is_verified(t: Target) {
         let mut rng = t.rng(0x5EED_000A);
         let (key, oracle) = t.random_key(&mut rng);
         let decrypted = || crate::soft::tests::CTR_CALLS.with(std::cell::Cell::get);
@@ -1904,7 +1992,7 @@ mod guard {
             let mut out = vec![0xA5; len];
             assert!(!key.open(nonce, &aad, &cipher, &mut out, &bad_tag));
             assert!(out.iter().all(|b| *b == 0));
-            assert_eq!(decrypted(), before, "len={len}");
+            assert_eq!(decrypted(), before, "{t} len={len}");
             assert!(key.open(nonce, &aad, &cipher, &mut out, &tag));
             assert_eq!((out, decrypted()), (plain, before + 1));
         }

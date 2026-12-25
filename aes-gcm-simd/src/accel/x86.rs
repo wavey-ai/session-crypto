@@ -755,6 +755,60 @@ macro_rules! block_methods {
             }
         }
 
+        /// With `AESKEYGENASSIST`, as in Gueron's white paper ("Intel Advanced
+        /// Encryption Standard (AES) New Instructions Set", 2010, §5.3): each
+        /// round key in a vector register, the words before the new one added
+        /// with two shifts. The word loop takes values in and out of vector
+        /// registers for each `SubWord`, one after the other: on Zen 5 the key
+        /// schedule was the longest part of a new key and a short seal.
+        #[inline(always)]
+        unsafe fn round_keys(key: &[u8; 32], rk: &mut [[u8; 16]; gcm::ROUND_KEYS]) {
+            // SAFETY: AES-NI and SSE2, which every kernel here has; the loads
+            // and stores are of the two halves of `key` and of whole round keys.
+            unsafe {
+                // `x ^ x << 32 ^ x << 64 ^ x << 96`: word `i` is the sum of words
+                // `0..=i`.
+                let spread = |x: __m128i| {
+                    let x = _mm_xor_si128(x, _mm_slli_si128::<4>(x));
+                    _mm_xor_si128(x, _mm_slli_si128::<8>(x))
+                };
+                let mut a = _mm_loadu_si128(key.as_ptr().cast());
+                let mut b = _mm_loadu_si128(key[16..].as_ptr().cast());
+                _mm_storeu_si128(rk[0].as_mut_ptr().cast(), a);
+                _mm_storeu_si128(rk[1].as_mut_ptr().cast(), b);
+                // An even round key: RotWord, SubWord and Rcon of the last word of
+                // the odd one before it (word 3 of the assist).
+                macro_rules! even {
+                    ($r:literal, $rcon:literal) => {
+                        let t = _mm_shuffle_epi32::<0xFF>(_mm_aeskeygenassist_si128::<$rcon>(b));
+                        a = _mm_xor_si128(spread(a), t);
+                        _mm_storeu_si128(rk[$r].as_mut_ptr().cast(), a);
+                    };
+                }
+                // An odd one: SubWord alone (word 2 of the assist).
+                macro_rules! odd {
+                    ($r:literal) => {
+                        let t = _mm_shuffle_epi32::<0xAA>(_mm_aeskeygenassist_si128::<0>(a));
+                        b = _mm_xor_si128(spread(b), t);
+                        _mm_storeu_si128(rk[$r].as_mut_ptr().cast(), b);
+                    };
+                }
+                even!(2, 0x01);
+                odd!(3);
+                even!(4, 0x02);
+                odd!(5);
+                even!(6, 0x04);
+                odd!(7);
+                even!(8, 0x08);
+                odd!(9);
+                even!(10, 0x10);
+                odd!(11);
+                even!(12, 0x20);
+                odd!(13);
+                even!(14, 0x40);
+            }
+        }
+
         #[inline(always)]
         unsafe fn x_store_power(k: &mut KeyData, p: usize, x: __m128i) {
             let i = POWERS - p;
