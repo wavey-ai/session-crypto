@@ -187,6 +187,78 @@ fn batches_of_1_to_9_and_more() {
     lengths::<17>();
 }
 
+/// The two shortcuts of a batch are taken only where they may be: whole words are
+/// copied as words, but not from the middle of one; and the states are not cleared
+/// before the first input, but before any other, wherever in a block the output ended.
+fn shortcuts<const RATE: usize, const N: usize>(one: fn(&[&[u8]], &mut [u8])) {
+    fn check<const RATE: usize, const N: usize>(
+        batch: &mut XofBatch<RATE, N>,
+        one: fn(&[&[u8]], &mut [u8]),
+        inputs: &[[u8; 40]; N],
+        when: &str,
+    ) {
+        let mut out: [Vec<u8>; N] = from_fn(|_| Vec::new());
+        macro_rules! squeeze {
+            ($($len:expr)*) => {$(
+                let mut now = [[0; $len]; N];
+                batch.squeeze(now.each_mut());
+                out.iter_mut().zip(&now).for_each(|(out, now)| out.extend(now));
+            )*};
+        }
+        // From every byte of a word, and over the end of a block.
+        squeeze!(1 8 16 1 24 8 1 8 1 8 1 8 1 8 1 8 1 8 RATE 8 RATE);
+        for (j, (input, out)) in inputs.iter().zip(&out).enumerate() {
+            let mut whole = vec![0; out.len()];
+            one(&[input], &mut whole);
+            assert!(*out == whole, "XofBatch<{RATE}, {N}>, {when}: {j}");
+        }
+    }
+    let inputs = |start: usize| -> [[u8; 40]; N] {
+        from_fn(|j| message(40, start + 1000 * j).try_into().unwrap())
+    };
+    let (before, now) = (inputs(1), inputs(77));
+    // For the start from a seed: the same for all, but for the last byte.
+    let last: [[u8; 1]; N] = from_fn(|j| [j as u8]);
+    let seed: [u8; 39] = message(39, 5).try_into().unwrap();
+    let seeded: [[u8; 40]; N] = from_fn(|j| [&seed[..], &last[j]].concat().try_into().unwrap());
+
+    let mut batch = XofBatch::<RATE, N>::new();
+    batch.start(now.each_ref());
+    check(&mut batch, one, &now, "the first input");
+    // How much output there was before the next input: whole blocks, too.
+    for blocks in 0..3 {
+        for more in [false, true] {
+            let when = format!("after {blocks} blocks, and more: {more}");
+            let use_before = |batch: &mut XofBatch<RATE, N>| {
+                batch.start(before.each_ref());
+                for _ in 0..blocks {
+                    batch.squeeze([[0; RATE]; N].each_mut());
+                }
+                if more {
+                    batch.squeeze([[0; 13]; N].each_mut());
+                }
+            };
+            use_before(&mut batch);
+            batch.start(now.each_ref());
+            check(&mut batch, one, &now, &when);
+            use_before(&mut batch);
+            batch.start_seeded(&seed, &last);
+            check(&mut batch, one, &seeded, &when);
+        }
+    }
+}
+
+#[test]
+fn shortcuts_only_where_they_may_be() {
+    shortcuts::<SHAKE128_RATE, 1>(shake128);
+    shortcuts::<SHAKE256_RATE, 1>(shake256);
+    shortcuts::<SHAKE128_RATE, 2>(shake128);
+    shortcuts::<SHAKE256_RATE, 3>(shake256);
+    shortcuts::<SHAKE128_RATE, 5>(shake128);
+    shortcuts::<SHAKE256_RATE, 8>(shake256);
+    shortcuts::<SHAKE128_RATE, 9>(shake128);
+}
+
 /// As ML-KEM may do it: different functions in one permutation.
 #[test]
 fn mixed_functions_in_one_batch() {
