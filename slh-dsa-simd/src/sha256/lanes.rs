@@ -20,6 +20,11 @@ pub trait Words<const L: usize>: Copy {
     /// `n` is a constant everywhere.
     fn right(self, n: u32) -> Self;
 
+    /// The same, and the compiler must not change the order of additions across it.
+    #[inline(always)]
+    fn so_far(self) -> Self {
+        self
+    }
     #[inline(always)]
     fn rotate(self, n: u32) -> Self {
         self.right(n).or(self.left(32 - n))
@@ -33,10 +38,11 @@ pub trait Words<const L: usize>: Copy {
     fn choose(self, yes: Self, no: Self) -> Self {
         no.xor(self.and(yes.xor(no)))
     }
-    /// The bit that at least two of the three have.
+    /// The bit that at least two of the three have. In the round before, `self` and
+    /// `b` were `b` and `c`, and the compiler sees that it has the second half of this.
     #[inline(always)]
     fn majority(self, b: Self, c: Self) -> Self {
-        self.and(b).or(c.and(self.or(b)))
+        b.xor(self.xor(b).and(b.xor(c)))
     }
     /// The words of `self` and `next` one after the other, 16 bits on.
     #[inline(always)]
@@ -104,15 +110,13 @@ fn compressed<V: Words<L>, const L: usize>(
                 let y = y.rotate(17).xor3(y.rotate(19), y.right(10));
                 w[$t % 16] = w[$t % 16].plus(x).plus(w[($t + 9) % 16].plus(y));
             }
-            let k = V::all(proof, K[$t / 4][$t % 4]);
+            let k = V::all(proof, K[$t]);
             let sum = $e.rotate(6).xor3($e.rotate(11), $e.rotate(25));
-            let one = $h
-                .plus(k.plus(w[$t % 16]))
-                .plus(sum)
-                .plus($e.choose($f, $g));
+            let one = $h.plus(k.plus(w[$t % 16])).so_far();
+            let one = one.plus($e.choose($f, $g)).so_far().plus(sum);
             let sum = $a.rotate(2).xor3($a.rotate(13), $a.rotate(22));
             $d = $d.plus(one);
-            $h = one.plus(sum.plus($a.majority($b, $c)));
+            $h = one.plus($a.majority($b, $c)).so_far().plus(sum);
         };
     }
     macro_rules! eight_rounds {
@@ -135,6 +139,19 @@ fn compressed<V: Words<L>, const L: usize>(
     after
 }
 
+/// Not with `map`, which the compiler makes a function of its own for so many words.
+#[inline(always)]
+fn load<V: Words<L>, const L: usize, const W: usize>(
+    proof: V::Proof,
+    words: &Lanes<L, W>,
+) -> [V; W] {
+    let mut loaded = [V::all(proof, 0); W];
+    for (to, from) in loaded.iter_mut().zip(&words.0) {
+        *to = V::load(proof, from);
+    }
+    loaded
+}
+
 /// [`super::Engine::compress`].
 #[inline(always)]
 pub fn compress<V: Words<L>, const L: usize>(
@@ -142,9 +159,7 @@ pub fn compress<V: Words<L>, const L: usize>(
     state: &mut Lanes<L, 8>,
     block: &Lanes<L, 16>,
 ) {
-    let before = state.0.each_ref().map(|w| V::load(proof, w));
-    let block = block.0.each_ref().map(|w| V::load(proof, w));
-    let after = compressed::<V, L>(proof, before, block);
+    let after = compressed::<V, L>(proof, load(proof, state), load(proof, block));
     for (to, from) in state.0.iter_mut().zip(after) {
         from.store(to);
     }
@@ -159,9 +174,9 @@ pub fn chain<V: Words<L>, const L: usize>(
     steps: u32,
 ) {
     let seed = seed.map(|w| V::all(proof, w));
-    let [a0, a1, a2, a3, a4] = chains.address.0.each_ref().map(|w| V::load(proof, w));
-    let mut step = V::load(proof, &chains.step.0[0]);
-    let mut value = chains.value.0.each_ref().map(|w| V::load(proof, w));
+    let [a0, a1, a2, a3, a4]: [V; 5] = load(proof, &chains.address);
+    let [mut step]: [V; 1] = load(proof, &chains.step);
+    let mut value: [V; 4] = load(proof, &chains.value);
     let [one, end, zero, bits] = [1, 0x8000_0000, 0, F_BITS].map(|w| V::all(proof, w));
     for _ in 0..steps {
         let [v0, v1, v2, v3] = value;

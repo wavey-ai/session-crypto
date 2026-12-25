@@ -166,7 +166,8 @@ fn engines_agree() {
         let seed = internal::sha256(Kernel::for_signing(), &[&[i]]);
         key[..32].copy_from_slice(&seed);
         key[32..48].copy_from_slice(&seed[8..24]);
-        let root = internal::public_root(Kernel::for_signing(), key[..48].try_into().unwrap());
+        let mut root = [0; 16];
+        internal::public_root(Kernel::for_signing(), key.first_chunk().unwrap(), &mut root);
         key[48..].copy_from_slice(&root);
         let public = key[32..].try_into().unwrap();
         let message: [&[u8]; 2] = [&seed[..i as usize], &key[32..]];

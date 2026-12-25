@@ -8,7 +8,7 @@
 
 pub use crate::sha256::Kernel;
 
-use crate::hash::{h_msg, prf_msg, Seed};
+use crate::hash::{bytes, h_msg, prf_msg, Seed};
 use crate::sha256::{with_engine, Engine, Sha256};
 use crate::signature::{split_mut, LAYERS};
 use crate::tree::{fors_sign, secret, xmss, Signer, HEIGHT};
@@ -16,12 +16,12 @@ use crate::{verify, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SIGNATURE_LEN};
 use secret_bytes::{memcheck, with_clean_stack};
 
 /// More of the stack than anything here needs: `tests/residue.rs` says if it is not.
-const STACK: usize = 64 * 1024;
+pub(crate) const STACK: usize = 64 * 1024;
 
-/// `PK.root` for the first 48 bytes of a secret key: `SK.seed`, `SK.prf`, `PK.seed`.
-#[must_use]
-pub fn public_root(kernel: Kernel, seeds: &[u8; 48]) -> [u8; 16] {
-    fn run<E: Engine<L>, const L: usize>(engine: E, seeds: &[u8; 48]) -> [u8; 16] {
+/// Writes `PK.root` for the first 48 bytes of a secret key: `SK.seed`, `SK.prf` and
+/// `PK.seed`.
+pub fn public_root(kernel: Kernel, seeds: &[u8; 48], root: &mut [u8; 16]) {
+    fn run<E: Engine<L>, const L: usize>(engine: E, seeds: &[u8; 48], root: &mut [u8; 16]) {
         let [sk_seed, _, pk_seed] = seeds.as_chunks::<16>().0 else {
             unreachable!()
         };
@@ -30,9 +30,9 @@ pub fn public_root(kernel: Kernel, seeds: &[u8; 48]) -> [u8; 16] {
             seed: &Seed::new(engine, pk_seed),
             secret: &secret(sk_seed),
         };
-        crate::hash::bytes(xmss(signer, LAYERS as u8 - 1, 0, None))
+        *root = bytes(xmss(signer, LAYERS as u8 - 1, 0, None));
     }
-    with_clean_stack::<STACK, _>(|| with_engine!(kernel, e => run(e, seeds)))
+    with_clean_stack::<STACK, _>(|| with_engine!(kernel, e => run(e, seeds, root)))
 }
 
 /// Signs a message in parts. `randomness` is `addrnd`, or `PK.seed` for the

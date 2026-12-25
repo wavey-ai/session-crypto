@@ -41,7 +41,7 @@ mod tree;
 mod verify;
 
 use internal::Kernel;
-use secret_bytes::{fill_random, memcheck, wipe, RandomError, Secret};
+use secret_bytes::{fill_random, memcheck, wipe, with_clean_stack, RandomError, Secret};
 
 /// The length of a public key.
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -136,9 +136,11 @@ impl SigningKey {
     }
 
     fn compute_root(&mut self) {
-        let seeds = self.0.first_chunk().expect("64 bytes have 48");
-        let root = internal::public_root(Kernel::for_signing(), seeds);
-        self.0[3 * SEED_LEN..].copy_from_slice(&root);
+        let (seeds, root) = self.0.split_at_mut(3 * SEED_LEN);
+        let (Ok(seeds), Ok(root)) = ((&*seeds).try_into(), root.try_into()) else {
+            unreachable!()
+        };
+        internal::public_root(Kernel::for_signing(), seeds, root);
     }
 
     fn public(&self) -> &[u8; PUBLIC_KEY_LEN] {
@@ -218,7 +220,12 @@ impl SigningKey {
             randomness,
             signature,
         );
-        if !self.public_key().verify(message, context, signature) {
+        // Nothing that this sees is secret. The stack is wiped so that a test can
+        // expect nothing at all to be left.
+        let good = with_clean_stack::<{ internal::STACK }, _>(|| {
+            self.public_key().verify(message, context, signature)
+        });
+        if !good {
             wipe(signature);
             return Err(SignError::Fault);
         }
@@ -289,3 +296,27 @@ impl std::fmt::Display for InvalidKey {
 }
 
 impl std::error::Error for InvalidKey {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bit of the key falls over between two signatures.
+    #[test]
+    fn no_wrong_signature_comes_out() {
+        let mut key = SigningKey::from_seeds(&[1; 16], &[2; 16], &[3; 16]);
+        let mut signature = [1; SIGNATURE_LEN];
+        for at in [0, 15, 32, 47, 48, 63] {
+            key.0[at] ^= 4;
+            for result in [
+                key.sign(b"message", b"", &mut signature),
+                key.sign_deterministic(b"message", b"", &mut signature),
+            ] {
+                assert!(matches!(result, Err(SignError::Fault)), "byte {at}");
+            }
+            assert!(signature == [0; SIGNATURE_LEN]);
+            key.0[at] ^= 4;
+        }
+        key.sign(b"message", b"", &mut signature).unwrap();
+    }
+}

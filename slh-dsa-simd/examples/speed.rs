@@ -31,7 +31,12 @@ fn main() {
     let only = args.next().unwrap_or_default();
     let rounds = args.next().map_or(20, |n| n.parse().expect("a number"));
     let mut key = [7; SECRET_KEY_LEN];
-    let root = public_root(Kernel::for_signing(), key[..48].try_into().expect("48"));
+    let mut root = [0; 16];
+    public_root(
+        Kernel::for_signing(),
+        key.first_chunk().expect("48"),
+        &mut root,
+    );
     key[48..].copy_from_slice(&root);
     let public = key[32..].try_into().expect("32");
     // As long as what wavey-rt signs: a key of ML-DSA-65, two times and a context.
@@ -50,7 +55,7 @@ fn main() {
         let name = name.split('(').next().unwrap_or(&name);
         run(&format!("{name} key"), &only, rounds, || {
             let seeds = black_box(&key).first_chunk().expect("48");
-            black_box(public_root(kernel, seeds));
+            public_root(kernel, seeds, black_box(&mut root));
         });
         run(&format!("{name} signature"), &only, rounds, || {
             let mut signature = [0; SIGNATURE_LEN];

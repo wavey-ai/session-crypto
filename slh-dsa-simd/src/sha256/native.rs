@@ -41,7 +41,7 @@ fn compressed<I: Instructions, const N: usize>(
     let mut state = before;
     macro_rules! four_rounds {
         ($($t:literal)*) => {$(
-            let k = i.load(&K[$t]);
+            let k = i.load(&K.as_chunks().0[$t]);
             for (state, w) in state.iter_mut().zip(&mut w) {
                 if $t >= 4 {
                     w[$t % 4] = i.schedule([

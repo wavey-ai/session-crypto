@@ -203,6 +203,22 @@ impl Words<16> for Of16 {
         Self(unsafe { _mm512_srl_epi32(self.0, _mm_cvtsi32_si128(n as i32)) })
     }
 
+    #[inline(always)]
+    fn so_far(self) -> Self {
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        fn opaque(mut x: __m512i) -> __m512i {
+            // SAFETY: there is no instruction in it, only a comment.
+            unsafe {
+                core::arch::asm!("/* {0} */", inout(zmm_reg) x,
+                    options(pure, nomem, nostack, preserves_flags));
+            }
+            x
+        }
+        // SAFETY: `self` is proof of AVX-512F.
+        Self(unsafe { opaque(self.0) })
+    }
+
     // Any function of three bits is one instruction here. The number is the column
     // of results in its table, for `self` 11110000, `b` 11001100 and `c` 10101010.
     #[inline(always)]

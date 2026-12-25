@@ -74,7 +74,8 @@ fn acvp_key_generation() {
             let seeds = ["skSeed", "skPrf", "pkSeed"].map(|n| test[n].hex_array::<16>());
             let expected: [u8; SECRET_KEY_LEN] = test["sk"].hex_array();
             for kernel in Kernel::all() {
-                let root = internal::public_root(kernel, &seeds.concat().try_into().unwrap());
+                let mut root = [0; 16];
+                internal::public_root(kernel, expected.first_chunk().unwrap(), &mut root);
                 assert_eq!(root, expected[48..], "{kernel:?} {test:?}");
             }
             let key = SigningKey::from_seeds(&seeds[0], &seeds[1], &seeds[2]);
