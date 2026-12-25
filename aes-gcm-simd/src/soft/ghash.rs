@@ -57,7 +57,7 @@
 ))]
 pub(crate) use narrow::{group, Powers};
 #[cfg(target_arch = "x86_64")]
-pub(crate) use narrow::{reduce_sums, Lanes, Sums};
+pub(crate) use narrow::{halves, reduce_sums, Lanes, Sums};
 #[cfg(not(any(
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
@@ -75,7 +75,7 @@ pub(crate) use wide::{group, Powers};
 /// `Q` (from `y^128`) and the parts of `Q * (y^127 + y^126 + y^121)` above
 /// `y^128`: `Q >> 1`, `Q >> 2` and `Q >> 7`.
 #[inline(always)]
-fn reduce(hi: u128, lo: u128) -> u128 {
+pub(crate) fn reduce(hi: u128, lo: u128) -> u128 {
     let q = lo ^ (lo << 121) ^ (lo << 126) ^ (lo << 127);
     hi ^ q ^ (q >> 1) ^ (q >> 2) ^ (q >> 7)
 }
@@ -86,6 +86,53 @@ fn reduce(hi: u128, lo: u128) -> u128 {
 pub(crate) fn first_entry(h: u128) -> u128 {
     let carry = 0u128.wrapping_sub(h >> 127);
     (h << 1) ^ (carry & ((0xC2 << 120) | 1))
+}
+
+/// The table entry of `H^2p` from that of `H^p`: the reduced square of `a`.
+///
+/// A square needs no product: in a polynomial over GF(2) the two mixed products of
+/// each pair of bits cancel out, and what is left is each bit at twice its
+/// position.
+#[inline(always)]
+pub(crate) fn square(a: u128) -> u128 {
+    reduce(bits_apart((a >> 64) as u64), bits_apart(a as u64))
+}
+
+/// The bits of `x` with a zero after each.
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+)))]
+#[inline(always)]
+fn bits_apart(x: u64) -> u128 {
+    let half = |x: u64| {
+        let x = (x | x << 16) & 0x0000_FFFF_0000_FFFF;
+        let x = (x | x << 8) & 0x00FF_00FF_00FF_00FF;
+        let x = (x | x << 4) & 0x0F0F_0F0F_0F0F_0F0F;
+        let x = (x | x << 2) & 0x3333_3333_3333_3333;
+        (x | x << 1) & 0x5555_5555_5555_5555
+    };
+    u128::from(half(x >> 32)) << 64 | u128::from(half(x & 0xFFFF_FFFF))
+}
+
+/// The same with the carry-less product of each byte with itself.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[inline(always)]
+fn bits_apart(x: u64) -> u128 {
+    use core::arch::aarch64::*;
+    let mut bytes = [0u8; 16];
+    // SAFETY: NEON is enabled for the whole build; the store is of the 16 bytes of
+    // `bytes`.
+    unsafe {
+        let x = vcreate_p8(x);
+        vst1q_u8(bytes.as_mut_ptr(), vreinterpretq_u8_p16(vmull_p8(x, x)));
+    }
+    u128::from_le_bytes(bytes)
 }
 
 /// The reduced sum of the products of the halves of 128-bit operands: of the low
@@ -102,7 +149,7 @@ pub(crate) fn reduce_halves(lo: u128, mid: u128, hi: u128) -> u128 {
     allow(dead_code, reason = "one of the two sizes is not used")
 )]
 mod wide {
-    use super::{first_entry, reduce_halves};
+    use super::{first_entry, reduce_halves, square};
 
     #[cfg(all(
         target_arch = "aarch64",
@@ -323,9 +370,14 @@ mod wide {
             powers[0] = Power::new(first_entry(h));
             for p in 2..=8 {
                 // The product of two entries is the entry of the summed exponent.
-                let mut sums = Sums::<Native>::new();
-                sums.add(powers[p / 2 - 1].value(), &powers[p - p / 2 - 1]);
-                powers[p - 1] = Power::new(sums.reduce());
+                let half = powers[p / 2 - 1].value();
+                powers[p - 1] = Power::new(if p % 2 == 0 {
+                    square(half)
+                } else {
+                    let mut sums = Sums::<Native>::new();
+                    sums.add(half, &powers[p - p / 2 - 1]);
+                    sums.reduce()
+                });
             }
         }
     }
@@ -373,7 +425,7 @@ mod wide {
     allow(dead_code, reason = "one of the two sizes is not used")
 )]
 mod narrow {
-    use super::{first_entry, reduce_halves};
+    use super::{first_entry, reduce_halves, square};
     use core::ops::{BitAnd, BitOr, BitXor};
 
     #[cfg(not(all(
@@ -640,16 +692,21 @@ mod narrow {
         /// The low and the high halves of the products in each lane.
         #[inline(always)]
         pub(crate) fn halves(&self) -> (V, V) {
-            let (mut lo, mut hi) = (V::splat(0), V::splat(0));
-            let [low, high, both] = &self.0;
-            for (c, ((&low, &high), &both)) in low.iter().zip(high).zip(both).enumerate() {
-                let mid = both ^ low ^ high;
-                // A shift by 32 bits moves each class to itself.
-                let mask = V::splat(CLASS << c);
-                lo = lo | ((low ^ mid.up()) & mask);
-                hi = hi | ((high ^ mid.down()) & mask);
-            }
-            (lo, hi)
+            // Written out: with full LTO for a processor with AVX-512 the compiler kept a
+            // loop here, and the sums in memory, in pieces of 64 bytes across two lines.
+            let [(lo0, hi0), (lo1, hi1)] = [self.class::<0>(), self.class::<1>()];
+            let [(lo2, hi2), (lo3, hi3)] = [self.class::<2>(), self.class::<3>()];
+            (lo0 | lo1 | lo2 | lo3, hi0 | hi1 | hi2 | hi3)
+        }
+
+        /// The bits of class `C` of [`Sums::halves`].
+        #[inline(always)]
+        fn class<const C: usize>(&self) -> (V, V) {
+            let [low, high, both] = [self.0[0][C], self.0[1][C], self.0[2][C]];
+            let mid = both ^ low ^ high;
+            // A shift by 32 bits moves each class to itself.
+            let mask = V::splat(CLASS << C);
+            ((low ^ mid.up()) & mask, (high ^ mid.down()) & mask)
         }
     }
 
@@ -689,31 +746,64 @@ mod narrow {
     impl Powers {
         /// Fills the table from `h = phi(AES_K(0))`.
         pub(crate) fn fill(&mut self, h: u128) {
-            self.set(1, first_entry(h));
-            // The product of two entries is the entry of the summed exponent. Two
-            // products at a time, one in each lane: `H^2` (twice), then `H^3` and
-            // `H^4`, `H^5` and `H^6`, `H^7` and `H^8`, each from two powers of half
-            // its exponent, which are there by then.
-            let factors = |p: usize| [8 - p / 2, 8 - (p - p / 2)];
-            for [p, q] in [[2, 2], [3, 4], [5, 6], [7, 8]] {
-                let ([a, b], [c, d]) = (factors(p), factors(q));
-                let mut sums = [Sums::<Native>::new(); 3];
-                for (sums, half) in sums.iter_mut().zip(&self.0) {
-                    sums.add(Pair::new(half[a], half[c]), Pair::new(half[b], half[d]));
-                }
-                let [lo, hi, mid] = [sums[0].totals(), sums[1].totals(), sums[2].totals()];
-                self.set(p, reduce_halves(lo[0], mid[0], hi[0]));
-                self.set(q, reduce_halves(lo[1], mid[1], hi[1]));
+            // The product of two entries is the entry of the summed exponent. Four
+            // of the powers are squares; the other three are made of nine products
+            // of 64 bits, two at a time, one in each lane.
+            let one = first_entry(h);
+            let two = square(one);
+            let four = square(two);
+            let product = |x: [u64; 2], y: [u64; 2]| {
+                let mut sums = Sums::<Native>::new();
+                sums.add(Pair::new(x[0], x[1]), Pair::new(y[0], y[1]));
+                sums.totals()
+            };
+            let (h1, h2, h4) = (halves(one), halves(two), halves(four));
+            // `H^3 = H * H^2` and `H^5 = H * H^4`.
+            let lo = product([h1[0]; 2], [h2[0], h4[0]]);
+            let hi = product([h1[1]; 2], [h2[1], h4[1]]);
+            let mid = product([h1[2]; 2], [h2[2], h4[2]]);
+            let three = reduce_halves(lo[0], mid[0], hi[0]);
+            let five = reduce_halves(lo[1], mid[1], hi[1]);
+            // `H^7 = H^3 * H^4`.
+            let h3 = halves(three);
+            let [lo, hi] = product([h3[0], h3[1]], [h4[0], h4[1]]);
+            let [mid, _] = product([h3[2], 0], [h4[2], 0]);
+            let seven = reduce_halves(lo, mid, hi);
+            self.set_all([
+                one,
+                two,
+                three,
+                four,
+                five,
+                square(three),
+                seven,
+                square(four),
+            ]);
+        }
+
+        /// Writes the entries of `H^1` to `H^8`.
+        #[inline(always)]
+        pub(crate) fn set_all(&mut self, entries: [u128; 8]) {
+            for (i, x) in entries.into_iter().enumerate() {
+                self.set(i + 1, x);
             }
         }
 
         /// Writes the entry of `H^p`, `x = phi(H^p) * y`.
-        pub(crate) fn set(&mut self, p: usize, x: u128) {
-            let (hi, lo) = ((x >> 64) as u64, x as u64);
-            for (halves, x) in self.0.iter_mut().zip([lo, hi, lo ^ hi]) {
+        #[inline(always)]
+        fn set(&mut self, p: usize, x: u128) {
+            for (halves, x) in self.0.iter_mut().zip(halves(x)) {
                 halves[8 - p] = x;
             }
         }
+    }
+
+    /// The low half of `x`, the high one, and their sum: the operands of
+    /// Karatsuba's three products.
+    #[inline(always)]
+    pub(crate) fn halves(x: u128) -> [u64; 3] {
+        let (hi, lo) = ((x >> 64) as u64, x as u64);
+        [lo, hi, lo ^ hi]
     }
 
     /// Absorbs the first `count` blocks, `1 <= count <= 8`, into the GHASH state
@@ -835,6 +925,20 @@ mod tests {
         }
         for _ in 0..if cfg!(miri) { 20 } else { 100_000 } {
             check(next(), next());
+        }
+    }
+
+    /// A square is the product of a number with itself, for every bit and for sums.
+    #[test]
+    fn squares_are_products() {
+        let mut next = random();
+        for n in 0..if cfg!(miri) { 20 } else { 10_000 } {
+            let mut number = || u128::from(next()) << 64 | u128::from(next());
+            let x = if n < 128 { 1 << n } else { number() };
+            let [lo, hi] = [x as u64, (x >> 64) as u64];
+            assert_eq!(bits_apart(lo), slow(lo, lo), "{lo:x}");
+            let product = reduce_halves(slow(lo, lo), slow(lo ^ hi, lo ^ hi), slow(hi, hi));
+            assert_eq!(square(x), product, "{x:x}");
         }
     }
 

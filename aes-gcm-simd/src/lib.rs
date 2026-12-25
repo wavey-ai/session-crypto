@@ -6,7 +6,7 @@
 //! AArch64, chosen at run time: see [`Kernel`]. Where those instructions are
 //! missing, the same types run AES in a bitsliced form and GHASH with integer
 //! multiplications (on AArch64 with NEON's products of bytes), both without a
-//! table or a branch that depends on a secret: on x86-64 with SSSE3 or AVX2, and
+//! branch or an address that depends on a secret: on x86-64 with SSSE3 or AVX2, and
 //! PCLMULQDQ where the processor has it without AES-NI, as the `bitsliced-*`
 //! kernels, and everywhere as [`Kernel::PORTABLE`].
 //! No C, no assembly, no build script and no dependency outside this workspace.

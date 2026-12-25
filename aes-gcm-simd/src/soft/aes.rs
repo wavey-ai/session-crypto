@@ -50,6 +50,10 @@ pub(crate) unsafe trait Plane:
 {
     /// Blocks in a set of eight planes.
     const BLOCKS: usize = 8;
+    /// Whether [`mix_columns`] turns all planes first and then adds them, or each by
+    /// itself: the order in which the compiler moves less of them about, by up to
+    /// 0.5 % of the instructions of a message.
+    const TURNED_AT_ONCE: bool = true;
     /// A plane of a round key as the key keeps it.
     type Key: Copy;
     /// That plane as this type.
@@ -263,12 +267,19 @@ fn round<P: Plane, const K: u32>(s: &mut [P; 8], key: &[P::Key; 8]) {
 fn mix_columns<P: Plane, const K: u32>(s: &mut [P; 8], key: &[P::Key; 8]) {
     // Loops and not `map`, which the compiler may leave a function of its own,
     // compiled without the instructions of `P`.
-    let a = *s;
-    let mut ra = a;
-    let mut t = a;
-    for i in 0..8 {
-        ra[i] = a[i].rho::<K>();
-        t[i] = a[i] ^ ra[i];
+    let (mut ra, mut t) = (*s, *s);
+    if P::TURNED_AT_ONCE {
+        for ra in &mut ra {
+            *ra = ra.rho::<K>();
+        }
+        for (t, ra) in t.iter_mut().zip(&ra) {
+            *t = *t ^ *ra;
+        }
+    } else {
+        for (t, ra) in t.iter_mut().zip(&mut ra) {
+            *ra = ra.rho::<K>();
+            *t = *t ^ *ra;
+        }
     }
     let t2 = xtime(&t);
     for i in 0..8 {
@@ -1073,6 +1084,7 @@ pub(crate) mod ssse3 {
     // SAFETY: SSE2 and SSSE3; a value exists only where the processor has them
     // (`key` and `pack` are the only ways to make one).
     unsafe impl Plane for V {
+        const TURNED_AT_ONCE: bool = false;
         type Key = sse2::V;
 
         #[inline(always)]
@@ -1229,6 +1241,7 @@ pub(crate) mod avx2 {
     // `pack` are the only ways to make one).
     unsafe impl Plane for W {
         const BLOCKS: usize = 16;
+        const TURNED_AT_ONCE: bool = false;
         type Key = sse2::V;
 
         #[inline(always)]

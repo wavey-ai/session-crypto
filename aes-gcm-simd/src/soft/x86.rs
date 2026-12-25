@@ -10,8 +10,10 @@
 //! SSE2, is `super::seal` and `super::open`.
 
 use super::aes::{self, avx2::W, ssse3, Native, RoundKeys};
-use super::ghash::{self, first_entry, reduce_halves, reduce_sums, Lanes, Powers, Sums};
-use super::Engine;
+use super::ghash::{
+    self, first_entry, halves, reduce, reduce_halves, reduce_sums, Lanes, Powers, Sums,
+};
+use super::{single, Engine};
 use core::arch::x86_64::*;
 use core::ops::{BitAnd, BitOr, BitXor};
 
@@ -98,6 +100,17 @@ struct Aligned([u8; 32]);
 fn align_frame() {
     let mut aligned = Aligned([0; 32]);
     core::hint::black_box(&mut aligned);
+}
+
+/// `v` as a little-endian number.
+#[inline(always)]
+fn wide(v: __m128i) -> u128 {
+    // SAFETY: SSE2, which every x86-64 processor has.
+    unsafe {
+        let low = _mm_cvtsi128_si64(v) as u64;
+        let high = _mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)) as u64;
+        u128::from(high) << 64 | u128::from(low)
+    }
 }
 
 /// `PSHUFB` index that reverses the bytes of each half of a block: a block is then
@@ -193,11 +206,6 @@ unsafe fn group_clmul(powers: &Powers, y: u128, blocks: &[[u8; 16]; 8], count: u
             let both = _mm_xor_si128(x, _mm_shuffle_epi32::<0x4E>(x));
             mid = _mm_xor_si128(mid, _mm_clmulepi64_si128::<0x00>(both, half(2)));
         }
-        let wide = |v: __m128i| {
-            let low = _mm_cvtsi128_si64(v) as u64;
-            let high = _mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)) as u64;
-            u128::from(high) << 64 | u128::from(low)
-        };
         reduce_halves(wide(lo), wide(mid), wide(hi))
     }
 }
@@ -215,11 +223,6 @@ unsafe fn product_clmul(a: u128, b: u128) -> u128 {
         let v = |x: u128| _mm_set_epi64x((x >> 64) as i64, x as i64);
         let (a, b) = (v(a), v(b));
         let sum = |x: __m128i| _mm_xor_si128(x, _mm_shuffle_epi32::<0x4E>(x));
-        let wide = |v: __m128i| {
-            let low = _mm_cvtsi128_si64(v) as u64;
-            let high = _mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)) as u64;
-            u128::from(high) << 64 | u128::from(low)
-        };
         let lo = _mm_clmulepi64_si128::<0x00>(a, b);
         let hi = _mm_clmulepi64_si128::<0x11>(a, b);
         let mid = _mm_clmulepi64_si128::<0x00>(sum(a), sum(b));
@@ -227,74 +230,119 @@ unsafe fn product_clmul(a: u128, b: u128) -> u128 {
     }
 }
 
-/// `Powers::fill` with `PCLMULQDQ`: each power from two of half its exponent.
+/// [`ghash::square`] with `PCLMULQDQ`: the products of the halves with themselves.
+///
+/// # Safety
+///
+/// PCLMULQDQ.
+#[inline(always)]
+unsafe fn square_clmul(a: u128) -> u128 {
+    // SAFETY: the caller's PCLMULQDQ; SSE2.
+    unsafe {
+        let a = _mm_set_epi64x((a >> 64) as i64, a as i64);
+        reduce(
+            wide(_mm_clmulepi64_si128::<0x11>(a, a)),
+            wide(_mm_clmulepi64_si128::<0x00>(a, a)),
+        )
+    }
+}
+
+/// [`ghash::square`] with `PSHUFB`: the bits of each half of a byte set apart by a
+/// table of 16 bytes, which is a register.
+///
+/// # Safety
+///
+/// SSSE3.
+#[inline(always)]
+unsafe fn square_shuffle(a: u128) -> u128 {
+    // SAFETY: the caller's SSSE3; the load is of 16 bytes.
+    unsafe {
+        const APART: [u8; 16] = [
+            0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x40, 0x41, 0x44, 0x45, 0x50, 0x51,
+            0x54, 0x55,
+        ];
+        let table = _mm_loadu_si128(APART.as_ptr().cast());
+        let nibble = _mm_set1_epi8(0x0F);
+        let a = _mm_set_epi64x((a >> 64) as i64, a as i64);
+        let low = _mm_shuffle_epi8(table, _mm_and_si128(a, nibble));
+        let high = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(a), nibble));
+        reduce(
+            wide(_mm_unpackhi_epi8(low, high)),
+            wide(_mm_unpacklo_epi8(low, high)),
+        )
+    }
+}
+
+/// `Powers::fill` with `PCLMULQDQ`: four squares and three products.
 ///
 /// # Safety
 ///
 /// PCLMULQDQ.
 #[inline(always)]
 unsafe fn powers_clmul(powers: &mut Powers, h: u128) {
-    let mut entry = [0u128; 9];
-    entry[1] = first_entry(h);
-    for p in 2..=8 {
-        // SAFETY: the caller's PCLMULQDQ.
-        entry[p] = unsafe { product_clmul(entry[p / 2], entry[p - p / 2]) };
+    // SAFETY: the caller's PCLMULQDQ.
+    unsafe {
+        let one = first_entry(h);
+        let two = square_clmul(one);
+        let three = product_clmul(one, two);
+        let four = square_clmul(two);
+        let five = product_clmul(one, four);
+        let six = square_clmul(three);
+        let seven = product_clmul(three, four);
+        powers.set_all([one, two, three, four, five, six, seven, square_clmul(four)]);
     }
-    for (p, x) in entry.iter().enumerate().skip(1) {
-        powers.set(p, *x);
-    }
-    secret_bytes::wipe(&mut entry);
 }
 
-/// `Powers::fill` on four lanes (AVX2): the 64-bit products of Karatsuba for
-/// `H^2`, then for `H^3` and `H^4`, then for `H^5` to `H^8`, each power from two
-/// of half its exponent, which are there by then; three, six and twelve products
-/// in one, two and three registers.
+/// Four carry-less products of 64 by 64 bits.
+///
+/// # Safety
+///
+/// AVX2.
+#[inline(always)]
+unsafe fn products_quad(x: [u64; 4], y: [u64; 4]) -> [u128; 4] {
+    #[repr(C, align(32))]
+    struct Four([u64; 4]);
+    let (x, y) = (Four(x), Four(y));
+    let (mut lo, mut hi) = (Four([0; 4]), Four([0; 4]));
+    // SAFETY: the caller's AVX2; loads and stores are of 32 bytes that are aligned to
+    // 32.
+    unsafe {
+        let x = Quad(_mm256_load_si256(x.0.as_ptr().cast()));
+        let y = Quad(_mm256_load_si256(y.0.as_ptr().cast()));
+        let mut sums = Sums::<Quad>::new();
+        sums.add(x, y);
+        let (l, h) = sums.halves();
+        _mm256_store_si256(lo.0.as_mut_ptr().cast(), l.0);
+        _mm256_store_si256(hi.0.as_mut_ptr().cast(), h.0);
+    }
+    core::array::from_fn(|i| u128::from(hi.0[i]) << 64 | u128::from(lo.0[i]))
+}
+
+/// `Powers::fill` on four lanes (AVX2): four squares, and the nine 64-bit products
+/// of Karatsuba for `H^3`, `H^5` and `H^7` in three registers.
 ///
 /// # Safety
 ///
 /// AVX2.
 #[inline(always)]
 unsafe fn powers_quad(powers: &mut Powers, h: u128) {
-    powers.set(1, first_entry(h));
-    for (first, count) in [(2, 1), (3, 2), (5, 4)] {
-        // Product `3k + half` is that of the halves `half` (low, high, their sum)
-        // of power `first + k`.
-        let mut x = [0u64; 12];
-        let mut y = [0u64; 12];
-        for k in 0..count {
-            let p = first + k;
-            for half in 0..3 {
-                x[3 * k + half] = powers.0[half][8 - p / 2];
-                y[3 * k + half] = powers.0[half][8 - (p - p / 2)];
-            }
-        }
-        let mut lo = [0u64; 12];
-        let mut hi = [0u64; 12];
-        let mut at = 0;
-        while at < 3 * count {
-            // SAFETY: the caller's AVX2; 4 of 12 values from `at <= 8` on.
-            unsafe {
-                let load = |v: &[u64; 12]| Quad(_mm256_loadu_si256(v[at..].as_ptr().cast()));
-                let mut sums = Sums::<Quad>::new();
-                sums.add(load(&x), load(&y));
-                let (l, h) = sums.halves();
-                _mm256_storeu_si256(lo[at..].as_mut_ptr().cast(), l.0);
-                _mm256_storeu_si256(hi[at..].as_mut_ptr().cast(), h.0);
-            }
-            at += 4;
-        }
-        let wide = |i: usize| u128::from(hi[i]) << 64 | u128::from(lo[i]);
-        for k in 0..count {
-            powers.set(
-                first + k,
-                reduce_halves(wide(3 * k), wide(3 * k + 2), wide(3 * k + 1)),
-            );
-        }
-        secret_bytes::wipe(&mut lo);
-        secret_bytes::wipe(&mut hi);
-        secret_bytes::wipe(&mut x);
-        secret_bytes::wipe(&mut y);
+    // SAFETY: the caller's AVX2, which no processor has without SSSE3.
+    unsafe {
+        let one = first_entry(h);
+        let two = square_shuffle(one);
+        let four = square_shuffle(two);
+        let ([a, b, c], h2, h4) = (halves(one), halves(two), halves(four));
+        // `H^3 = H * H^2` and `H^5 = H * H^4`.
+        let [lo3, hi3, mid3, lo5] = products_quad([a, b, c, a], [h2[0], h2[1], h2[2], h4[0]]);
+        let [hi5, mid5, _, _] = products_quad([b, c, 0, 0], [h4[1], h4[2], 0, 0]);
+        let three = reduce_halves(lo3, mid3, hi3);
+        let five = reduce_halves(lo5, mid5, hi5);
+        // `H^7 = H^3 * H^4`.
+        let [a, b, c] = halves(three);
+        let [lo, hi, mid, _] = products_quad([a, b, c, 0], [h4[0], h4[1], h4[2], 0]);
+        let seven = reduce_halves(lo, mid, hi);
+        let (six, eight) = (square_shuffle(three), square_shuffle(four));
+        powers.set_all([one, two, three, four, five, six, seven, eight]);
     }
 }
 
@@ -319,11 +367,14 @@ unsafe fn group_pair(powers: &Powers, y: u128, blocks: &[[u8; 16]; 8], count: us
 }
 
 /// Defines a kernel: its [`Engine`], the functions of it that use the kernel's
-/// features, and its entry for the table.
+/// features, and its entry for the table. `stack` is how many bytes of the stack a
+/// call overwrites before it returns (see `super::STACK`).
 macro_rules! kernel {
     (
         $module:ident, $name:literal, [$($feature:tt),+],
-        wide: $wide:ty, narrow: $narrow:ty, group: $group:path, powers: $powers:path
+        wide: $wide:ty, narrow: $narrow:ty, single: $single:ty,
+        group: $group:path, powers: $powers:path,
+        stack: $stack:literal
     ) => {
         pub(crate) mod $module {
             use super::*;
@@ -370,6 +421,14 @@ macro_rules! kernel {
                     unsafe { group(powers, y, blocks, count) }
                 }
                 #[inline(always)]
+                unsafe fn keys(key: &[u8; 32], expanded: &mut RoundKeys<Native>) -> [u8; 16] {
+                    let mut round_keys = [[0u8; 16]; 15];
+                    // SAFETY: the caller's contract.
+                    let h = unsafe { first(key, &mut round_keys) };
+                    aes::expand(&round_keys, expanded);
+                    h
+                }
+                #[inline(always)]
                 unsafe fn powers(powers: &mut Powers, h: u128) {
                     // SAFETY: the caller's contract.
                     unsafe { fill(powers, h) }
@@ -381,7 +440,19 @@ macro_rules! kernel {
             /// The kernel's features.
             #[inline(never)]
             $(#[target_feature(enable = $feature)])+
+            unsafe fn first(key: &[u8; 32], round_keys: &mut [[u8; 16]; 15]) -> [u8; 16] {
+                align_frame();
+                // SAFETY: the features are enabled here.
+                unsafe { single::keys_and_zero::<$single>(key, round_keys) }
+            }
+
+            /// # Safety
+            ///
+            /// The kernel's features.
+            #[inline(never)]
+            $(#[target_feature(enable = $feature)])+
             unsafe fn fill(powers: &mut Powers, h: u128) {
+                align_frame();
                 // SAFETY: the features are enabled here.
                 unsafe { $powers(powers, h) }
             }
@@ -438,7 +509,7 @@ macro_rules! kernel {
                 len: usize,
             ) -> [u8; 16] {
                 // SAFETY: the caller's contract.
-                unsafe { super::super::seal::<E>(store, nonce, aad, src, dst, len) }
+                unsafe { super::super::seal::<E, $stack>(store, nonce, aad, src, dst, len) }
             }
 
             /// # Safety
@@ -455,7 +526,7 @@ macro_rules! kernel {
                 tag: &[u8; 16],
             ) -> bool {
                 // SAFETY: the caller's contract.
-                unsafe { super::super::open::<E>(store, nonce, aad, src, dst, len, tag) }
+                unsafe { super::super::open::<E, $stack>(store, nonce, aad, src, dst, len, tag) }
             }
         }
     };
@@ -463,19 +534,27 @@ macro_rules! kernel {
 
 kernel! {
     avx2_clmul, "bitsliced-avx2-pclmulqdq", ["avx2", "pclmulqdq"],
-    wide: W, narrow: ssse3::V, group: group_clmul, powers: powers_clmul
+    wide: W, narrow: ssse3::V, single: single::x86::TwoRows,
+    group: group_clmul, powers: powers_clmul,
+    stack: 5120
 }
 kernel! {
     avx2_only, "bitsliced-avx2", ["avx2"],
-    wide: W, narrow: ssse3::V, group: group_quad, powers: powers_quad
+    wide: W, narrow: ssse3::V, single: single::x86::TwoRows,
+    group: group_quad, powers: powers_quad,
+    stack: 5120
 }
 kernel! {
     ssse3_clmul, "bitsliced-ssse3-pclmulqdq", ["ssse3", "pclmulqdq"],
-    wide: ssse3::V, narrow: ssse3::V, group: group_clmul, powers: powers_clmul
+    wide: ssse3::V, narrow: ssse3::V, single: single::x86::OneRow,
+    group: group_clmul, powers: powers_clmul,
+    stack: 4096
 }
 kernel! {
     ssse3_only, "bitsliced-ssse3", ["ssse3"],
-    wide: ssse3::V, narrow: ssse3::V, group: group_pair, powers: powers_integer
+    wide: ssse3::V, narrow: ssse3::V, single: single::x86::OneRow,
+    group: group_pair, powers: powers_integer,
+    stack: 4096
 }
 
 /// The kernels of this module, in the order of preference.

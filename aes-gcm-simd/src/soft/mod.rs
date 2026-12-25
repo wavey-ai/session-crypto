@@ -9,11 +9,21 @@
 
 mod aes;
 mod ghash;
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )
+))]
+mod single;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
 use crate::kernel::{bit_lengths, Imp, Nonce, Ops, Store};
 use aes::{Native, RoundKeys};
+use core::mem::MaybeUninit;
 use ghash::Powers;
 
 /// The key material of the kernels of this module.
@@ -25,13 +35,17 @@ pub(crate) struct KeyData {
 }
 
 /// How many bytes of the stack a call may use, which it overwrites before it
-/// returns. The x86-64 release build uses about 1.5 KiB below the wipe (frame
-/// sizes read from its code); other builds differ, and `tests/residue.rs` finds
-/// what a deeper one leaves behind.
+/// returns. How much it does use depends on the build. With the overwriting taken
+/// out, `tests/residue.rs` found the deepest word that depends on a secret 1.8 KiB
+/// down in the x86-64 release build of `portable`, and at most 2.7 KiB in twelve
+/// builds of it and of the `bitsliced-ssse3` kernels (`opt-level` "z" without LTO);
+/// `bitsliced-avx2` takes more, 2.5 KiB and at most 4.1, and has a larger number of
+/// its own (`x86.rs`). The same test finds what a still deeper build leaves behind.
 const STACK: usize = 4096;
 
 /// How many bytes of the stack key setup may use, which it overwrites before it
-/// returns; more in builds with debug assertions, as for `STACK`.
+/// returns: found as for `STACK`, at most 3.2 KiB. More in builds with debug
+/// assertions.
 const SETUP_STACK: usize = if cfg!(debug_assertions) {
     16 * 1024
 } else {
@@ -85,6 +99,23 @@ pub(crate) trait Engine {
     ///
     /// As [`Engine::wide`]; `1 <= count <= 8`.
     unsafe fn group(powers: &Powers, y: u128, blocks: &[[u8; 16]; 8], count: usize) -> u128;
+    /// Writes the round keys of `key` in the form of the planes, and returns
+    /// `AES_K(0)`, which is the key of GHASH. What it leaves on the stack, `setup`
+    /// overwrites.
+    ///
+    /// # Safety
+    ///
+    /// As [`Engine::wide`].
+    #[inline(always)]
+    unsafe fn keys(key: &[u8; 32], expanded: &mut RoundKeys<Native>) -> [u8; 16] {
+        let mut round_keys = [[0u8; 16]; 15];
+        aes::schedule(key, &mut round_keys);
+        aes::expand(&round_keys, expanded);
+        let mut h = [[0u8; 16]; 8];
+        // SAFETY: the caller's processor.
+        unsafe { Self::narrow(expanded, &mut h) };
+        h[0]
+    }
     /// Fills the table of powers from `h = phi(AES_K(0))`, as `Powers::fill`.
     ///
     /// # Safety
@@ -113,6 +144,19 @@ impl Engine for Portable {
     unsafe fn narrow(keys: &RoundKeys<Native>, blocks: &mut [[u8; 16]; 8]) {
         // SAFETY: `Native` is of the whole build.
         unsafe { aes::encrypt::<Native>(keys, blocks) }
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    unsafe fn keys(key: &[u8; 32], expanded: &mut RoundKeys<Native>) -> [u8; 16] {
+        let mut round_keys = [[0u8; 16]; 15];
+        // SAFETY: NEON is enabled for the whole build.
+        let h = unsafe { single::keys_and_zero::<single::neon::Quarters>(key, &mut round_keys) };
+        aes::expand(&round_keys, expanded);
+        h
     }
 
     /// One function for all: `ghash::group` is long, and it is called once for
@@ -145,17 +189,11 @@ unsafe fn setup_here<E: Engine>(store: *mut Store, key: &[u8; 32]) {
     // SAFETY: the caller's contract; all zeroes is a valid `KeyData`, and it
     // is overwritten whole below.
     let k = unsafe { &mut (*store).soft };
-    let mut round_keys = [[0u8; 16]; 15];
-    aes::schedule(key, &mut round_keys);
-    aes::expand(&round_keys, &mut k.round_keys);
-    secret_bytes::wipe(&mut round_keys);
-    let mut h = [[0u8; 16]; 8];
     // SAFETY: the caller's processor.
     unsafe {
-        E::narrow(&k.round_keys, &mut h);
-        E::powers(&mut k.powers, u128::from_be_bytes(h[0]));
+        let h = E::keys(key, &mut k.round_keys);
+        E::powers(&mut k.powers, u128::from_be_bytes(h));
     }
-    secret_bytes::wipe(&mut h);
 }
 
 /// The keystream of a message, 8 or 16 blocks at a time: `AES_K(nonce || i)` for
@@ -165,7 +203,9 @@ struct Keystream<'a, E> {
     nonce: Nonce,
     /// The counter of the first of `blocks`.
     counter: u32,
-    blocks: [[u8; 16]; 16],
+    /// The first `made` are blocks of the keystream. The others may never have been
+    /// written: most messages are short, and most kernels make 8 at once.
+    blocks: [MaybeUninit<[u8; 16]>; 16],
     /// How many of `blocks` are made, and how many of those used up.
     made: usize,
     used: usize,
@@ -176,25 +216,23 @@ struct Keystream<'a, E> {
 }
 
 impl<'a, E: Engine> Keystream<'a, E> {
-    /// The keystream of a message of `len` bytes.
+    /// The keystream of a message of `len` bytes, of which nothing is made yet.
     ///
     /// # Safety
     ///
     /// This processor has the instructions of `E`.
     #[inline(always)]
     unsafe fn new(k: &'a KeyData, nonce: Nonce, len: usize) -> Self {
-        let mut new = Keystream {
+        Keystream {
             keys: &k.round_keys,
             nonce,
             counter: 1,
-            blocks: [[0; 16]; 16],
+            blocks: [MaybeUninit::uninit(); 16],
             made: 0,
             used: 0,
             left: 1 + len.div_ceil(16),
             engine: core::marker::PhantomData,
-        };
-        new.make();
-        new
+        }
     }
 
     /// Makes `blocks` from `counter`: 16 if the message needs more than 8.
@@ -202,34 +240,67 @@ impl<'a, E: Engine> Keystream<'a, E> {
     fn make(&mut self) {
         let n = if E::WIDE && self.left > 8 { 16 } else { 8 };
         for (i, block) in self.blocks[..n].iter_mut().enumerate() {
-            block[..8].copy_from_slice(&self.nonce.0.to_le_bytes());
-            block[8..12].copy_from_slice(&self.nonce.1.to_le_bytes());
             // Modulo 2^32, as GCM's inc32.
-            block[12..].copy_from_slice(&self.counter.wrapping_add(i as u32).to_be_bytes());
+            let counter = self.counter.wrapping_add(i as u32);
+            block.write(counter_block(self.nonce, counter));
         }
+        let blocks = self.blocks.as_mut_ptr().cast::<[u8; 16]>();
         // SAFETY: a value of this type is made only where the processor has the
-        // instructions of `E` (`new`).
+        // instructions of `E` (`new`). `blocks` points to 16 blocks that are this
+        // value's alone, of which the first `n`, 8 or 16, were written just now.
         unsafe {
             if n == 16 {
-                E::wide(self.keys, &mut self.blocks);
+                E::wide(self.keys, &mut *blocks.cast::<[[u8; 16]; 16]>());
             } else {
-                E::narrow(self.keys, (&mut self.blocks[..8]).try_into().expect("8"));
+                E::narrow(self.keys, &mut *blocks.cast::<[[u8; 16]; 8]>());
             }
         }
         self.made = n;
         self.left = self.left.saturating_sub(n);
     }
 
+    /// The blocks that are made and not used up, at least one: the next ones are made
+    /// if there is none. Whoever uses some of them adds their number to `used`.
     #[inline(always)]
-    fn next(&mut self) -> &[u8; 16] {
+    fn rest(&mut self) -> &[[u8; 16]] {
         if self.used == self.made {
             self.counter = self.counter.wrapping_add(self.made as u32);
             self.make();
             self.used = 0;
         }
-        self.used += 1;
-        &self.blocks[self.used - 1]
+        let blocks = self.blocks.as_ptr().cast::<[u8; 16]>();
+        // SAFETY: the first `made` of the 16 blocks are written, and `used < made`.
+        unsafe { core::slice::from_raw_parts(blocks.add(self.used), self.made - self.used) }
     }
+
+    #[inline(always)]
+    fn next(&mut self) -> [u8; 16] {
+        let block = self.rest()[0];
+        self.used += 1;
+        block
+    }
+}
+
+/// `nonce || counter`.
+///
+/// In one piece: the AES loads the whole block right after, and a load of bytes that
+/// several stores have written has to wait until all of them are in the cache.
+#[inline(always)]
+fn counter_block(nonce: Nonce, counter: u32) -> [u8; 16] {
+    let end = u64::from(counter.swap_bytes()) << 32 | u64::from(nonce.1);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::*;
+        let mut block = [0; 16];
+        // SAFETY: SSE2 is enabled for the whole build; the store is of 16 bytes.
+        unsafe {
+            let x = _mm_set_epi64x(end as i64, nonce.0 as i64);
+            _mm_storeu_si128(block.as_mut_ptr().cast(), x);
+        }
+        block
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    (u128::from(end) << 64 | u128::from(nonce.0)).to_le_bytes()
 }
 
 /// GHASH over whole groups of eight blocks with one reduction each: the blocks
@@ -301,8 +372,7 @@ impl<'a, E: Engine> Hash<'a, E> {
     }
 }
 
-/// Encrypts or decrypts `len` bytes from `src` to `dst` with the `keystream`, and
-/// hands each ciphertext block to `hash` if there is one.
+/// Encrypts or decrypts `len` bytes from `src` to `dst` with the `keystream`.
 ///
 /// # Safety
 ///
@@ -313,7 +383,6 @@ unsafe fn ctr<E: Engine>(
     src: *const u8,
     dst: *mut u8,
     len: usize,
-    mut hash: Option<&mut Hash<'_, E>>,
 ) {
     #[cfg(test)]
     tests::CTR_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -323,32 +392,27 @@ unsafe fn ctr<E: Engine>(
     };
     let mut done = 0;
     while len - done >= 16 {
-        // SAFETY: `done + 16 <= len`, within both ranges, which are identical or
-        // disjoint: this block is read whole before it is written.
-        let mut block = unsafe { src.add(done).cast::<[u8; 16]>().read_unaligned() };
-        xor(&mut block, keystream.next());
-        // SAFETY: as above.
-        unsafe { dst.add(done).cast::<[u8; 16]>().write_unaligned(block) };
-        if let Some(hash) = hash.as_deref_mut() {
-            hash.block(block);
+        let mut used = 0;
+        for k in keystream.rest().iter().take((len - done) / 16) {
+            // SAFETY: `done + 16 <= len`, within both ranges, which are identical or
+            // disjoint: this block is read whole before it is written.
+            let mut block = unsafe { src.add(done).cast::<[u8; 16]>().read_unaligned() };
+            xor(&mut block, k);
+            // SAFETY: as above.
+            unsafe { dst.add(done).cast::<[u8; 16]>().write_unaligned(block) };
+            done += 16;
+            used += 1;
         }
-        done += 16;
+        keystream.used += used;
     }
     let n = len - done;
     if n > 0 {
         let mut block = [0u8; 16];
         // SAFETY: as above, for the last `n < 16` bytes.
         unsafe { core::ptr::copy_nonoverlapping(src.add(done), block.as_mut_ptr(), n) };
-        xor(&mut block, keystream.next());
+        xor(&mut block, &keystream.next());
         // SAFETY: as above.
         unsafe { core::ptr::copy_nonoverlapping(block.as_ptr(), dst.add(done), n) };
-        if let Some(hash) = hash {
-            // The ciphertext, with zeroes after it.
-            for b in &mut block[n..] {
-                *b = 0;
-            }
-            hash.block(block);
-        }
     }
 }
 
@@ -357,7 +421,7 @@ unsafe fn ctr<E: Engine>(
 /// As `Ops::seal`, with a store that `setup` made, on a processor with the
 /// instructions of `E`.
 #[inline(always)]
-unsafe fn seal<E: Engine>(
+unsafe fn seal<E: Engine, const STACK: usize>(
     store: &Store,
     nonce: Nonce,
     aad: &[u8],
@@ -369,17 +433,21 @@ unsafe fn seal<E: Engine>(
     let k = unsafe { &store.soft };
     let mut tag = [0u8; 16];
     secret_bytes::with_clean_stack::<STACK, _>(|| {
-        // SAFETY: the caller's processor.
-        let (mut keystream, mut hash) = unsafe {
-            (
-                Keystream::<E>::new(k, nonce, len),
-                Hash::<E>::new(&k.powers),
-            )
-        };
-        let mask = u128::from_be_bytes(*keystream.next());
+        // SAFETY: the caller's processor. (One after the other: a pair of the two would
+        // be a copy of both.)
+        let mut keystream = unsafe { Keystream::<E>::new(k, nonce, len) };
+        let mask = u128::from_be_bytes(keystream.next());
+        // SAFETY: as above.
+        let mut hash = unsafe { Hash::<E>::new(&k.powers) };
         hash.bytes(aad);
-        // SAFETY: the caller's contract.
-        unsafe { ctr(&mut keystream, src, dst, len, Some(&mut hash)) };
+        // One after the other: with each block hashed as soon as it is encrypted, 1316
+        // bytes took 2 to 6 percent longer (Zen 5).
+        // SAFETY: the caller's contract; `ctr` has written the `len` bytes at `dst`,
+        // which are the caller's alone.
+        unsafe {
+            ctr(&mut keystream, src, dst, len);
+            hash.bytes(core::slice::from_raw_parts(dst, len));
+        }
         tag = (hash.finish(aad.len(), len) ^ mask).to_be_bytes();
     });
     tag
@@ -390,7 +458,7 @@ unsafe fn seal<E: Engine>(
 /// As `Ops::open`, with a store that `setup` made, on a processor with the
 /// instructions of `E`.
 #[inline(always)]
-unsafe fn open<E: Engine>(
+unsafe fn open<E: Engine, const STACK: usize>(
     store: &Store,
     nonce: Nonce,
     aad: &[u8],
@@ -405,14 +473,12 @@ unsafe fn open<E: Engine>(
     // register behind, in which the two tags were compared.
     let mut authentic = false;
     secret_bytes::with_clean_stack::<STACK, _>(|| {
-        // SAFETY: the caller's processor.
-        let (mut keystream, mut hash) = unsafe {
-            (
-                Keystream::<E>::new(k, nonce, len),
-                Hash::<E>::new(&k.powers),
-            )
-        };
-        let mask = u128::from_be_bytes(*keystream.next());
+        // SAFETY: the caller's processor. (One after the other: a pair of the two would
+        // be a copy of both.)
+        let mut keystream = unsafe { Keystream::<E>::new(k, nonce, len) };
+        let mask = u128::from_be_bytes(keystream.next());
+        // SAFETY: as above.
+        let mut hash = unsafe { Hash::<E>::new(&k.powers) };
         hash.bytes(aad);
         // SAFETY: `src` is readable for `len` bytes.
         hash.bytes(unsafe { core::slice::from_raw_parts(src, len) });
@@ -427,7 +493,7 @@ unsafe fn open<E: Engine>(
             return;
         }
         // SAFETY: the caller's contract.
-        unsafe { ctr(&mut keystream, src, dst, len, None) };
+        unsafe { ctr(&mut keystream, src, dst, len) };
         authentic = true;
     });
     authentic
@@ -445,7 +511,7 @@ unsafe fn seal_portable(
     len: usize,
 ) -> [u8; 16] {
     // SAFETY: the caller's contract; every processor has `Portable`'s.
-    unsafe { seal::<Portable>(store, nonce, aad, src, dst, len) }
+    unsafe { seal::<Portable, STACK>(store, nonce, aad, src, dst, len) }
 }
 
 /// # Safety
@@ -461,7 +527,7 @@ unsafe fn open_portable(
     tag: &[u8; 16],
 ) -> bool {
     // SAFETY: the caller's contract; every processor has `Portable`'s.
-    unsafe { open::<Portable>(store, nonce, aad, src, dst, len, tag) }
+    unsafe { open::<Portable, STACK>(store, nonce, aad, src, dst, len, tag) }
 }
 
 #[cfg(test)]
@@ -508,7 +574,7 @@ pub(crate) mod tests {
         keystream.make();
         let p = got.as_mut_ptr().cast::<u8>();
         // SAFETY: the 16 * 36 bytes of `got`, in place.
-        unsafe { ctr(&mut keystream, p, p, 16 * got.len(), None) };
+        unsafe { ctr(&mut keystream, p, p, 16 * got.len()) };
         want.truncate(got.len());
         for eight in want.as_chunks_mut::<8>().0 {
             // SAFETY: `Native` is of the whole build.

@@ -60,7 +60,19 @@ for c in "$@"; do
   fi
   # Builds for size need the most of the stack, up to two times as much.
   if [ "$c" = aes-gcm-simd ]; then
-    echo "== SKIPPED: $c leaves something on the stack in builds for size (25 December 2026)"
+    echo "== SKIPPED: the kernels of $c with AES instructions leave something on the stack in builds for size (25 December 2026); the others must not"
+    kernels=portable
+    if [ "$(uname -m)" = x86_64 ]; then
+      kernels="bitsliced-avx2-pclmulqdq bitsliced-avx2 bitsliced-ssse3-pclmulqdq bitsliced-ssse3 portable"
+    fi
+    for level in s z; do
+      for kernel in $kernels; do
+        echo "== opt-level $level, $kernel"
+        AES_GCM_SIMD_KERNEL=$kernel CARGO_PROFILE_RELEASE_OPT_LEVEL=$level CARGO_PROFILE_RELEASE_LTO=off \
+          CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/opt_$level \
+          step cargo test --quiet --release --package "$c" --test residue
+      done
+    done
   elif [ -e "$c/tests/residue.rs" ]; then
     for level in s z; do
       CARGO_PROFILE_RELEASE_OPT_LEVEL=$level CARGO_PROFILE_RELEASE_LTO=off \

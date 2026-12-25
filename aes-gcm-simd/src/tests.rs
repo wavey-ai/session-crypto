@@ -1028,6 +1028,57 @@ fn self_test_covers_every_route_of_the_512_bit_kernel() {
     has("several vectors of AAD", &|r| !r.short && r.aad > 128);
 }
 
+/// The same for the kernels without AES instructions, `portable` included: the
+/// batches of `Keystream` and the groups of `Hash` in `soft/mod.rs`.
+#[test]
+fn self_test_covers_every_route_of_the_bitsliced_kernels() {
+    // Associated data, ciphertext and the block of lengths are hashed by eights. How
+    // the last ones are laid out, and which powers they take, goes by their number.
+    // After a whole group, so that the state that they are added to is not zero.
+    let groups = self_test::CASES.map(|(len, aad)| aad.div_ceil(16) + len.div_ceil(16) + 1);
+    for last in 1..=8 {
+        assert!(
+            groups.iter().any(|n| *n > 8 && (n - 1) % 8 + 1 == last),
+            "a last group of {last} blocks"
+        );
+    }
+    // The keystream is made in batches. Blocks of a batch that are not used may be
+    // wrong without anybody noticing.
+    #[derive(PartialEq)]
+    struct Batch {
+        made: usize,
+        /// The block that masks the tag included.
+        used: usize,
+    }
+    for wide in [8, 16] {
+        let batches = self_test::CASES.map(|(len, _)| {
+            let (mut left, mut batches) = (1 + len.div_ceil(16), Vec::new());
+            while left > 0 {
+                let made = if left > 8 { wide } else { 8 };
+                let used = left.min(made);
+                batches.push(Batch { made, used });
+                left -= used;
+            }
+            batches
+        });
+        let has = |what: &str, route: &dyn Fn(&[Batch]) -> bool| {
+            assert!(batches.iter().any(|b| route(b)), "{wide}: {what}");
+        };
+        for made in [8, wide] {
+            has("a batch alone", &|b| b.len() == 1 && b[0].made == made);
+            has("a batch after others", &|b| {
+                b.len() > 1 && b[b.len() - 1].made == made
+            });
+            has("a last batch that is not used up", &|b| {
+                b.last().is_some_and(|b| b.made == made && b.used < made)
+            });
+            has("a last batch that is used up", &|b| {
+                b.last() == Some(&Batch { made, used: made })
+            });
+        }
+    }
+}
+
 /// Kernels that encrypt and decrypt without a mistake, and are careless with a
 /// message that is not authentic.
 mod careless {
