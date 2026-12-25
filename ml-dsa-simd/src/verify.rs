@@ -22,9 +22,11 @@ struct Expanded {
     bytes: [u8; PUBLIC_KEY_LEN],
     /// `tr`.
     hash: [u8; 64],
-    matrix: [[Poly; L]; K],
+    /// These two are boxes, so that the stack does not have to hold all of a key before
+    /// it goes to the heap: see `STACK` in `sign.rs`.
+    matrix: Box<[[Poly; L]; K]>,
     /// The transform of `t1 * 2^d`.
-    t1: [Poly; K],
+    t1: Box<[Poly; K]>,
 }
 
 impl VerifyingKey {
@@ -60,8 +62,8 @@ impl VerifyingKey {
         Self(Box::new(Expanded {
             bytes: [0; PUBLIC_KEY_LEN],
             hash: [0; 64],
-            matrix: [[[0; N]; L]; K],
-            t1: [[0; N]; K],
+            matrix: vec![[[0; N]; L]; K].try_into().expect("K rows"),
+            t1: vec![[0; N]; K].try_into().expect("K polynomials"),
         }))
     }
 
@@ -116,7 +118,7 @@ impl VerifyingKey {
         ntt(&mut c);
 
         let mut high_bits = [0; K * 128];
-        let rows = self.0.matrix.iter().zip(&self.0.t1).zip(&hint);
+        let rows = self.0.matrix.iter().zip(self.0.t1.iter()).zip(&hint);
         for (((row, t1), hint), out) in rows.zip(high_bits.as_chunks_mut::<128>().0) {
             // Lines 9 and 10. The factors: below q, below gamma1 + 8 * q, below
             // 9 * q; so six products, each below q, whoever made key and signature.

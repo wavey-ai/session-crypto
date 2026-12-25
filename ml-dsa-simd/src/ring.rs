@@ -126,9 +126,11 @@ const fn multiply(a: i32, b: i32, b_low: i32) -> i32 {
 
 /// Congruent to `a`, and small: at most `2^22 + 8191 * |a / 2^23|` rounded up, in
 /// absolute value, which is below 6.3 million for every `a` below `2^31 - 2^22`.
+///
+/// `a / q`, rounded, with 2^23 for q, which is q + 8191: as `reduce32` in the
+/// reference implementation of CRYSTALS-Dilithium does it.
 #[inline(always)]
 const fn reduce(a: i32) -> i32 {
-    // 2^23 is q + 8191.
     let t = (a + (1 << 22)) >> 23;
     a - t * Q
 }
@@ -164,33 +166,34 @@ fn canonical_row(x: &mut Row) {
     }
 }
 
-/// `HighBits` (Algorithm 37) of numbers from 0 to q - 1: `r1`, from 0 to 15, of
-/// `r = r1 * 2 * gamma2 + r0` modulo q.
+/// How often `2 * gamma2` goes into a number from 0 to q - 1, to the nearest, and
+/// down from half-way: from 0 to 16, where 16 is for those that are so close to q
+/// that they count as negative (Algorithm 36, line 3).
 ///
-/// Without a division (RUSTSEC-2025-0144): `r / (2 * gamma2)`, rounded to the
-/// nearest, is `ceil(r / 128) / 4092`, rounded, and 1025 / 2^22 is close enough to
-/// 1 / 4092. That this is so for each of the q numbers is for a test to say.
+/// That is `r + gamma2 - 1` divided by `2 * gamma2`, rounded down. There is no
+/// division (RUSTSEC-2025-0144): `2 * gamma2` is 1023 * 2^9, and dividing by one
+/// less than a power of 2 takes two shifts. With `x = 1023 * a + b`, `b` below 1023
+/// and `a` no more than 1023, `x >> 10` is `a`, or `a - 1` if `b` is less than `a`;
+/// so `x + (x >> 10) + 1` is `1024 * a + b + 1`, or `1024 * a + b`, and in both cases
+/// `a` is what is left of it after a shift by 10. A test looks at each of the q
+/// numbers.
 #[inline(always)]
-fn high_row(r: &Row, r1: &mut Row) {
-    for (r, r1) in r.iter().zip(r1) {
-        // 16 is where r is so close to q that it counts as negative: line 3.
-        *r1 = ((((r + 127) >> 7) * 1025 + (1 << 21)) >> 22) & 15;
-    }
+const fn quotient(r: i32) -> i32 {
+    const { assert!(2 * GAMMA2 == 1023 << 9) };
+    let x = (r + GAMMA2 - 1) >> 9;
+    (x + (x >> 10) + 1) >> 10
 }
 
-/// `LowBits` (Algorithm 38) of numbers from 0 to q - 1, given their high bits:
-/// `r0`, from `-gamma2` to `gamma2`.
+/// `r1` of `Decompose` (Algorithm 36), given the [`quotient`].
 #[inline(always)]
-fn low_row(r: &Row, r1: &Row, r0: &mut Row) {
-    let mut mask = [0; ROW];
-    for i in 0..ROW {
-        r0[i] = r[i] - r1[i] * (2 * GAMMA2);
-        mask[i] = (Q - 1) / 2 - r0[i];
-    }
-    negative(&mut mask);
-    for i in 0..ROW {
-        r0[i] -= mask[i] & Q;
-    }
+const fn high_part(quotient: i32) -> i32 {
+    quotient & 15
+}
+
+/// `r0` of `Decompose`, given `r` and its [`quotient`]: one less if that is 16.
+#[inline(always)]
+const fn low_part(r: i32, quotient: i32) -> i32 {
+    r - quotient * (2 * GAMMA2) - (quotient >> 4)
 }
 
 // ---------------------------------------------------------------------------
@@ -427,19 +430,15 @@ vectorised! {
 
     /// `HighBits` (Algorithm 37) of numbers from 0 to q - 1.
     pub fn high_bits(r: &Poly, r1: &mut Poly) {
-        let rows = r.as_chunks::<ROW>().0.iter().zip(r1.as_chunks_mut::<ROW>().0);
-        for (r, r1) in rows {
-            high_row(r, r1);
+        for (r, r1) in r.iter().zip(r1) {
+            *r1 = high_part(quotient(*r));
         }
     }
 
     /// `LowBits` (Algorithm 38) of numbers from 0 to q - 1.
     pub fn low_bits(r: &Poly, r0: &mut Poly) {
-        let rows = r.as_chunks::<ROW>().0.iter().zip(r0.as_chunks_mut::<ROW>().0);
-        for (r, r0) in rows {
-            let mut r1 = [0; ROW];
-            high_row(r, &mut r1);
-            low_row(r, &r1, r0);
+        for (r, r0) in r.iter().zip(r0) {
+            *r0 = low_part(*r, quotient(*r));
         }
     }
 
@@ -450,11 +449,9 @@ vectorised! {
         let mut count = 0;
         let rows = r.as_chunks::<ROW>().0.iter().zip(s.as_chunks::<ROW>().0);
         for ((r, s), hint) in rows.zip(hint.as_chunks_mut::<ROW>().0) {
-            let (mut differ, mut s1) = ([0; ROW], [0; ROW]);
-            high_row(r, &mut differ);
-            high_row(s, &mut s1);
+            let mut differ = [0; ROW];
             for i in 0..ROW {
-                differ[i] ^= s1[i];
+                differ[i] = high_part(quotient(r[i])) ^ high_part(quotient(s[i]));
             }
             hide(&mut differ);
             for i in 0..ROW {
@@ -469,16 +466,11 @@ vectorised! {
     /// `UseHint` (Algorithm 40) of numbers from 0 to q - 1, to which it writes. Not
     /// for secrets.
     pub fn use_hint(hint: &Poly, r: &mut Poly) {
-        let rows = r.as_chunks_mut::<ROW>().0.iter_mut();
-        for (r, hint) in rows.zip(hint.as_chunks::<ROW>().0) {
-            let (mut r1, mut r0) = ([0; ROW], [0; ROW]);
-            high_row(r, &mut r1);
-            low_row(r, &r1, &mut r0);
-            for i in 0..ROW {
-                // Zero goes down: line 4 says r0 <= 0 (RUSTSEC-2026-0125).
-                let step = if r0[i] > 0 { hint[i] } else { -hint[i] };
-                r[i] = (r1[i] + step) & 15;
-            }
+        for (r, hint) in r.iter_mut().zip(hint) {
+            let quotient = quotient(*r);
+            // Zero goes down: line 4 says r0 <= 0 (RUSTSEC-2026-0125).
+            let step = if low_part(*r, quotient) > 0 { *hint } else { -*hint };
+            *r = high_part(quotient + step);
         }
     }
 
@@ -737,6 +729,20 @@ mod tests {
             test_support::hex(&hash),
             "f930663417278156ab05d940294a77210a809c924d8ab63ec72f4526247602c7"
         );
+    }
+
+    /// The tests of the functions that there are twice, with the code for processors
+    /// without AVX2.
+    #[test]
+    fn without_avx2() {
+        WITHOUT_AVX2.set(true);
+        reductions();
+        the_transform_is_as_defined();
+        the_transform_does_not_overflow();
+        products_of_polynomials();
+        rounding_of_every_number();
+        hints();
+        the_largest_coefficient_counts();
     }
 
     #[test]

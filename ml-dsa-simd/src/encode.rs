@@ -88,7 +88,7 @@ fn unpack_with<const BITS: usize>(bytes: &[u8], a: &mut Poly, f: impl Fn(i32) ->
     }
 }
 
-/// Packs numbers from -4 to 4, and says whether they are.
+/// Packs numbers from -4 to 4, and does not check that they are.
 pub fn pack_short(a: &Poly, out: &mut [u8]) {
     pack::<4>(a, crate::ETA, out);
 }

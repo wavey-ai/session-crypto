@@ -15,7 +15,11 @@ use secret_bytes::memcheck::mark_public;
 use secret_bytes::{fill_random, with_clean_stack, Mask, RandomError, Secret};
 
 /// What is wiped of the stack after each function that handles secrets, in bytes:
-/// more than any of them uses, says `tests/residue.rs`.
+/// more than any of them uses, says `tests/residue.rs`, for the build that it runs in.
+///
+/// On x86-64, 36 kB were enough in twelve builds: `opt-level` 1, 2, 3, s and z, with LTO
+/// and without, with AVX-512, and with Rust 1.92. Without optimisation nothing like it
+/// is: such a build leaves words on the stack that depend on secrets.
 const STACK: usize = 48 * 1024;
 
 /// How often signing is tried (Appendix C, Table 3).
@@ -64,8 +68,14 @@ impl SigningKey {
     /// `secret_bytes::fill_random` instead, keep it, and use
     /// [`SigningKey::from_seed`].
     pub fn generate() -> Result<Self, RandomError> {
+        Self::generate_with(fill_random)
+    }
+
+    /// Where the random bytes come from is an argument, so that a test can say what is
+    /// asked for: a key that is made from too few of them looks like any other.
+    fn generate_with<E>(fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<Self, E> {
         let mut seed = Secret::<[u8; SEED_LEN]>::zeroed();
-        fill_random(&mut *seed)?;
+        fill(&mut *seed)?;
         Ok(Self::from_seed(&seed))
     }
 
@@ -110,7 +120,7 @@ impl SigningKey {
             }
             key.complete(rho);
             let mut again = Box::new(Secret::zeroed());
-            key.write_expanded(&mut again);
+            key.encode(&mut again);
             fine = fine & Mask::equal_bytes(&**again, bytes);
             // That something is not a key is no secret of a key.
             if fine.declassify() {
@@ -124,25 +134,28 @@ impl SigningKey {
     /// Writes the key in the standard's expanded form (Algorithm 24). The caller has
     /// to wipe it.
     pub fn write_expanded(&self, out: &mut [u8; EXPANDED_KEY_LEN]) {
-        with_clean_stack::<STACK, _>(|| {
-            let (rho, rest) = out.split_at_mut(32);
-            let (key_seed, rest) = rest.split_at_mut(32);
-            let (hash, rest) = rest.split_at_mut(64);
-            let (short, t0) = rest.split_at_mut((L + K) * 128);
-            rho.copy_from_slice(&self.public.as_bytes()[..32]);
-            key_seed.copy_from_slice(&*self.private.seed);
-            hash.copy_from_slice(self.public.hash());
-            let mut a = Secret::zeroed();
-            let polys = self.private.s1.iter().chain(&*self.private.s2);
-            for (transform, out) in polys.zip(short.as_chunks_mut::<128>().0) {
-                back(transform, &mut a);
-                pack_short(&a, out);
-            }
-            for (transform, out) in self.private.t0.iter().zip(t0.as_chunks_mut::<416>().0) {
-                back(transform, &mut a);
-                pack::<13>(&a, T0_MAX, out);
-            }
-        });
+        with_clean_stack::<STACK, _>(|| self.encode(out));
+    }
+
+    /// `skEncode` (Algorithm 24). The stack is for the caller to wipe.
+    fn encode(&self, out: &mut [u8; EXPANDED_KEY_LEN]) {
+        let (rho, rest) = out.split_at_mut(32);
+        let (key_seed, rest) = rest.split_at_mut(32);
+        let (hash, rest) = rest.split_at_mut(64);
+        let (short, t0) = rest.split_at_mut((L + K) * 128);
+        rho.copy_from_slice(&self.public.as_bytes()[..32]);
+        key_seed.copy_from_slice(&*self.private.seed);
+        hash.copy_from_slice(self.public.hash());
+        let mut a = Secret::zeroed();
+        let polys = self.private.s1.iter().chain(&*self.private.s2);
+        for (transform, out) in polys.zip(short.as_chunks_mut::<128>().0) {
+            back(transform, &mut a);
+            pack_short(&a, out);
+        }
+        for (transform, out) in self.private.t0.iter().zip(t0.as_chunks_mut::<416>().0) {
+            back(transform, &mut a);
+            pack::<13>(&a, T0_MAX, out);
+        }
     }
 
     /// The public key.
@@ -155,8 +168,21 @@ impl SigningKey {
     /// for, of up to 255 bytes. With random bytes of the operating system, and an
     /// error if there are none.
     pub fn sign(&self, message: &[u8], context: &[u8]) -> Result<[u8; SIGNATURE_LEN], Error> {
+        self.sign_hedged(fill_random, message, context)
+    }
+
+    /// As [`Self::generate_with`].
+    fn sign_hedged<E>(
+        &self,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<[u8; SIGNATURE_LEN], Error>
+    where
+        Error: From<E>,
+    {
         let mut randomness = Secret::<[u8; 32]>::zeroed();
-        fill_random(&mut *randomness)?;
+        fill(&mut *randomness)?;
         self.sign_with_randomness(message, context, &randomness)
     }
 
@@ -368,5 +394,49 @@ fn back(transform: &Poly, a: &mut Poly) {
 impl core::fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("SigningKey(ML-DSA-65, ..)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A source that gives known bytes, once, and says how many were asked for.
+    fn known(asked: &mut usize) -> impl FnOnce(&mut [u8]) -> Result<(), Error> + '_ {
+        |bytes| {
+            *asked = bytes.len();
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = i as u8 + 1;
+            }
+            Ok(())
+        }
+    }
+
+    /// All 32 bytes, and what they are goes into the key and into the signature: no
+    /// vector would notice if it was fewer.
+    #[test]
+    fn all_of_the_random_bytes_are_used() {
+        let bytes = core::array::from_fn(|i| i as u8 + 1);
+        let mut asked = 0;
+        let key = SigningKey::generate_with(known(&mut asked)).unwrap();
+        assert_eq!(asked, 32);
+        let expected = SigningKey::from_seed(&bytes);
+        assert_eq!(key.verifying_key(), expected.verifying_key());
+
+        asked = 0;
+        let signature = key.sign_hedged(known(&mut asked), b"message", b"context");
+        assert_eq!(asked, 32);
+        let expected = key.sign_with_randomness(b"message", b"context", &bytes);
+        assert_eq!(signature, expected);
+    }
+
+    #[test]
+    fn without_random_bytes_there_is_an_error() {
+        // Any error will do.
+        let none = |_: &mut [u8]| Err(Error::InvalidKey);
+        assert!(SigningKey::generate_with(none).is_err());
+        let key = SigningKey::from_seed(&[1; SEED_LEN]);
+        let signature = key.sign_hedged(none, b"message", b"context");
+        assert_eq!(signature, Err(Error::InvalidKey));
     }
 }
