@@ -28,6 +28,11 @@ else
 fi
 for c in "$@"; do
   [ "$c" = test-support ] && continue
+  if [ -e "$c/tests/residue.rs" ]; then
+    # Another build has other frames: without LTO they are larger, for one.
+    CARGO_PROFILE_RELEASE_LTO=off CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/no_lto \
+      step cargo test --quiet --release --package "$c" --test residue
+  fi
   step tools/no_division.sh "$c"
   if [ ! -e "$c/tests/memcheck.rs" ]; then
     echo "== $c has no tests/memcheck.rs"
