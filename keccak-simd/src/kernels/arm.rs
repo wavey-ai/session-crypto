@@ -3,6 +3,7 @@
 //! parity of three lanes, `rax1` all of theta's `c ^ d.rotate_left(1)`, `xar` a
 //! lane of theta and rho in one, and `bcax` a lane of chi.
 
+use super::clear::after_neon as clear_registers;
 use super::{cast, lanes, set_lanes, AnyBits, PI, RHO, ROUND_CONSTANTS};
 use core::arch::aarch64::*;
 

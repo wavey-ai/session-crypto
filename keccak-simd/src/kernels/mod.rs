@@ -1,12 +1,21 @@
 //! The permutation on `N` states: the kernels this processor has, and how the
 //! states are shared out among them.
 //!
-//! Every kernel is the same 24 rounds, written once, in `round!`, on 25 values
-//! of a type with one lane of each state that it permutes: `u64` for one state,
-//! a vector register for 2, 4 or 8. A kernel says what five operations are for
-//! its type. Which kernels there are is found out once, when the first state is
-//! permuted, and is no secret; nothing that is hashed changes which instructions
-//! run.
+//! Every kernel is the same 24 rounds, on 25 values of a type with one lane of each
+//! state that it permutes: `u64` for one state, a vector register for 2, 4 or 8. A
+//! kernel says what five operations are for its type. The round is written twice,
+//! and both forms make their lanes with `plane!`:
+//!
+//! * `round!`, for all the vector kernels: `kernel!` calls it through `rounds!`;
+//! * `round_with_parity!`, for the scalar kernels, `x1` and `x1_bmi` in `scalar.rs`,
+//!   through `rounds_with_parity!`: the parity of the columns is carried from one
+//!   round to the next. This is what runs for one input, and for a state that is
+//!   left over, but where AVX-512 has a kernel for that.
+//!
+//! Which kernels there are is found out once, when the first state is permuted, and
+//! is no secret; nothing that is hashed changes which instructions run.
+//!
+//! At its end a kernel puts zeroes into the registers, see `clear.rs`.
 //!
 //! | Processor | Kernels, states at once |
 //! |---|---|
@@ -24,7 +33,8 @@
 use crate::permutation::{PI, RHO, ROUND_CONSTANTS};
 
 /// One round of KECCAK-p\[1600\] (FIPS 202, 3.2), from `$a` to `$e`, both arrays
-/// of 25 values of the kernel's type; `$rc` is the round constant in every lane.
+/// of 25 values of the kernel's type; `$rc` is the round constant in every lane. For
+/// the vector kernels; those for general registers use [`round_with_parity!`].
 ///
 /// It calls the functions of the kernel where it is used, all of the type of a
 /// lane `V`:
@@ -69,7 +79,9 @@ macro_rules! round {
 
 /// The same, with the parity of the columns of `$a` given in `$c`, which is left
 /// with that of `$e`: each lane goes into it as soon as it is made, while it is
-/// in a register, instead of being loaded again at the start of the next round.
+/// in a register, instead of being loaded again at the start of the next round. For
+/// the scalar kernels.
+///
 /// In general registers that saves about 3% of the instructions; with AVX-512,
 /// where the parity of five lanes is two instructions, it costs some.
 macro_rules! round_with_parity {
@@ -227,9 +239,12 @@ macro_rules! kernel {
         rounds!(a, $splat);
         let _: [(); 25] =
             each_lane!(|i: usize| set_lanes::<$w, USED>($flat, $stride, i, $j, cast(a[i])));
+        clear_registers();
     }};
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod clear;
 mod scalar;
 
 #[cfg(target_arch = "x86_64")]
@@ -519,6 +534,42 @@ pub(crate) fn fills(kernel: Kernel) -> core::ops::RangeInclusive<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The best kernels that this processor has are the ones that are used. All would be
+    /// right without them, and slow.
+    #[test]
+    fn best_kernels_are_used() {
+        use Kernel::*;
+        #[cfg(target_arch = "x86_64")]
+        let expected = {
+            use std::arch::is_x86_feature_detected as has;
+            let one = if has!("bmi1") && has!("bmi2") {
+                ScalarBmi
+            } else {
+                Scalar
+            };
+            if has!("avx512f") && has!("avx512vl") {
+                let (x2, x4, x8) = (Avx512x2, Avx512x4, Avx512x8);
+                [x2, x2, x4, x4, x8, x8, x8, x8]
+            } else if has!("avx2") {
+                let x4 = Avx2x4;
+                [one, x4, x4, x4, x4, x4, x4, x4]
+            } else {
+                [one; 8]
+            }
+        };
+        #[cfg(target_arch = "aarch64")]
+        let expected = if std::arch::is_aarch64_feature_detected!("sha3") {
+            let x2 = NeonSha3x2;
+            [Scalar, x2, x2, x2, x2, x2, x2, x2]
+        } else {
+            [Scalar; 8]
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let expected = [Scalar; 8];
+        println!("used here: {:?}", Set::detected());
+        assert_eq!(Set::detected(), Set(expected));
+    }
 
     /// No branch and no address depends on the states, says valgrind, in every
     /// set of kernels that it lets this processor run (not AVX-512). Run with the

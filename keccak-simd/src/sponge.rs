@@ -1,8 +1,7 @@
 //! One input: SHA3 and SHAKE (FIPS 202, 4 to 6).
 
-use crate::permutation::STACK;
+use crate::permutation::{copying, permuting};
 use crate::{State, SHA3, SHA3_256_RATE, SHA3_512_RATE, SHAKE, SHAKE128_RATE, SHAKE256_RATE};
-use secret_bytes::with_clean_stack;
 
 /// A state, and how many bytes of its current block have been used.
 struct Sponge<const RATE: usize> {
@@ -25,21 +24,18 @@ impl<const RATE: usize> Sponge<RATE> {
         self.used = 0;
     }
 
-    /// Leaves `used` below the rate.
     #[inline]
     fn absorb(&mut self, bytes: &[u8]) {
-        let rest = if bytes.len() < RATE - self.used {
-            bytes
+        if bytes.len() < RATE - self.used {
+            copying::<1, _>(|| self.absorb_here(bytes));
         } else {
-            with_clean_stack::<STACK, _>(|| self.absorb_blocks(bytes))
-        };
-        self.state.xor(0, self.used, rest);
-        self.used += rest.len();
+            permuting::<1, _>(|| self.absorb_here(bytes));
+        }
     }
 
-    /// Absorbs the blocks that `bytes` fills, and returns what is left.
+    /// The same, for use inside [`permuting`]. Leaves `used` below the rate.
     #[inline]
-    fn absorb_blocks<'a>(&mut self, mut bytes: &'a [u8]) -> &'a [u8] {
+    fn absorb_here(&mut self, mut bytes: &[u8]) {
         while bytes.len() >= RATE - self.used {
             let (block, rest) = bytes.split_at(RATE - self.used);
             self.state.xor(0, self.used, block);
@@ -47,7 +43,8 @@ impl<const RATE: usize> Sponge<RATE> {
             self.used = 0;
             bytes = rest;
         }
-        bytes
+        self.state.xor(0, self.used, bytes);
+        self.used += bytes.len();
     }
 
     /// The end of the message. Leaves `used` at the rate: nothing to read yet.
@@ -60,15 +57,15 @@ impl<const RATE: usize> Sponge<RATE> {
     #[inline]
     fn squeeze(&mut self, out: &mut [u8]) {
         if out.len() <= RATE - self.used {
-            self.state.read(0, self.used, out);
-            self.used += out.len();
+            copying::<1, _>(|| self.squeeze_here(out));
         } else {
-            with_clean_stack::<STACK, _>(|| self.squeeze_blocks(out));
+            permuting::<1, _>(|| self.squeeze_here(out));
         }
     }
 
+    /// The same, for use inside [`permuting`].
     #[inline]
-    fn squeeze_blocks(&mut self, mut out: &mut [u8]) {
+    fn squeeze_here(&mut self, mut out: &mut [u8]) {
         while !out.is_empty() {
             if self.used == RATE {
                 self.state.permute_here();
@@ -199,19 +196,30 @@ impl<const RATE: usize> core::fmt::Debug for Xof<RATE> {
 #[inline]
 fn hash<const RATE: usize, const LEN: usize>(parts: &[&[u8]], out: &mut [u8; LEN]) {
     let mut hash = Hash::<RATE, LEN>::new();
-    for part in parts {
-        hash.absorb(part);
-    }
-    hash.finish(out);
+    whole(&mut hash.0, parts, SHA3, out);
 }
 
 #[inline]
 fn xof<const RATE: usize>(parts: &[&[u8]], out: &mut [u8]) {
     let mut xof = Xof::<RATE>::new();
-    for part in parts {
-        xof.absorb(part);
-    }
-    xof.squeeze(out);
+    whole(&mut xof.sponge, parts, SHAKE, out);
+}
+
+/// Everything at once, with a new sponge.
+#[inline]
+fn whole<const RATE: usize>(
+    sponge: &mut Sponge<RATE>,
+    parts: &[&[u8]],
+    domain: u8,
+    out: &mut [u8],
+) {
+    permuting::<1, _>(|| {
+        for part in parts {
+            sponge.absorb_here(part);
+        }
+        sponge.finish(domain);
+        sponge.squeeze_here(out);
+    });
 }
 
 /// SHA3-256 of `parts`, one after the other.

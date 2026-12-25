@@ -28,13 +28,45 @@ pub(crate) const PI: [usize; 25] = {
     from
 };
 
-/// How much of the stack to wipe after permutations, from the frame of the
-/// function that made them down. Twenty-five words do not fit in the registers of
-/// every kernel, and what the compiler keeps on the stack instead is as good as
-/// the state: any of it can be computed back. On x86-64 the deepest kernel needs
-/// about 1.5 kB at present, with the frames above it; how much it may be is for
-/// `tests/residue.rs` to say.
-pub(crate) const STACK: usize = 2048;
+/// How much of the stack is wiped after permutations of several states, or of one,
+/// and after bytes were only copied into states or out of them.
+///
+/// Twenty-five words do not fit in the registers of every kernel, and what the
+/// compiler keeps on the stack instead is as good as the state: any of it can be
+/// computed back. The deepest kernel, for eight states with AVX-512, has a frame of
+/// about 1.2 kB, and of 1.8 kB without LTO; above it is that of the function which
+/// copies the bytes. That one must not grow with the number of states, which can be
+/// any: what is as large as that, arrays of slices as well, stays with the caller,
+/// and only references to it go into [`permuting`] and [`copying`].
+///
+/// That it is enough is for `tests/residue.rs` to say.
+const STACK: usize = 4096;
+const STACK_OF_ONE: usize = 2048;
+const STACK_OF_COPYING: usize = 1024;
+const STACK_OF_COPYING_ONE: usize = 256;
+
+/// Runs `f`, an operation with permutations of `N` states, all of it below the
+/// caller's frame, and wipes what it needed of the stack: once, not after each
+/// permutation.
+#[inline(always)]
+pub(crate) fn permuting<const N: usize, R>(f: impl FnOnce() -> R) -> R {
+    if N == 1 {
+        with_clean_stack::<STACK_OF_ONE, _>(f)
+    } else {
+        with_clean_stack::<STACK, _>(f)
+    }
+}
+
+/// The same for an operation that only copies bytes into `N` states or out of them:
+/// where registers run short, some of those bytes go over the stack too.
+#[inline(always)]
+pub(crate) fn copying<const N: usize, R>(f: impl FnOnce() -> R) -> R {
+    if N == 1 {
+        with_clean_stack::<STACK_OF_COPYING_ONE, _>(f)
+    } else {
+        with_clean_stack::<STACK_OF_COPYING, _>(f)
+    }
+}
 
 /// The round constants of iota (Algorithms 5 and 6).
 pub(crate) const ROUND_CONSTANTS: [u64; 24] = {
@@ -66,6 +98,17 @@ pub(crate) const ROUND_CONSTANTS: [u64; 24] = {
 /// With it, streams of different functions can share a permutation: SHAKE128 and
 /// SHAKE256 differ only in their rate, for [`State::xor_last`] and for how much
 /// of the state may be read. Wiped when dropped.
+///
+/// # What is left on the stack
+///
+/// [`permute`](Self::permute) wipes what it needed of the stack. The functions that
+/// copy bytes, [`xor`](Self::xor), [`xor_last`](Self::xor_last) and
+/// [`read`](Self::read), do not: they are compiled into the function that calls
+/// them, and where that runs out of registers, bytes of the message or of the output
+/// stay in its frame. The same goes for what a caller does with
+/// [`words`](Self::words). If they are secret, do all of it inside
+/// `secret_bytes::with_clean_stack`, with the `State` itself outside, as the other
+/// functions of this crate do.
 #[repr(C, align(64))]
 pub struct State<const N: usize> {
     words: Secret<[[u64; N]; 25]>,
@@ -118,18 +161,17 @@ impl<const N: usize> State<N> {
     /// The 24 rounds, on every state.
     #[inline]
     pub fn permute(&mut self) {
-        with_clean_stack::<STACK, _>(|| self.permute_here());
+        permuting::<N, _>(|| self.permute_here());
     }
 
-    /// The same, without wiping the stack afterwards: for the functions of this
-    /// crate, which wipe it once, with `with_clean_stack::<STACK, _>`, around all
-    /// the permutations that they make.
+    /// The same, without wiping the stack afterwards: for use inside [`permuting`].
     #[inline]
     pub(crate) fn permute_here(&mut self) {
         permute(&mut self.words);
     }
 
-    /// Adds `bytes` to state `j` from byte `at` on.
+    /// Adds `bytes` to state `j` from byte `at` on. Some of them may stay in the
+    /// caller's frame, see [above](Self#what-is-left-on-the-stack).
     ///
     /// # Panics
     ///
@@ -159,7 +201,8 @@ impl<const N: usize> State<N> {
     }
 
     /// Adds to state `j` a last block of a message, shorter than `RATE`, with the
-    /// padding: `domain` is `0x06` for SHA3 and `0x1F` for SHAKE.
+    /// padding: `domain` is `0x06` for SHA3 and `0x1F` for SHAKE. Some of it may stay
+    /// in the caller's frame, see [above](Self#what-is-left-on-the-stack).
     ///
     /// # Panics
     ///
@@ -179,7 +222,8 @@ impl<const N: usize> State<N> {
         self.words[RATE / 8 - 1][j] ^= 1 << 63;
     }
 
-    /// Copies bytes of state `j`, from byte `at` on, to `out`.
+    /// Copies bytes of state `j`, from byte `at` on, to `out`. Some of them may stay
+    /// in the caller's frame, see [above](Self#what-is-left-on-the-stack).
     ///
     /// # Panics
     ///

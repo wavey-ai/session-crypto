@@ -1,33 +1,21 @@
 //! `N` inputs of equal length at once.
 
-use crate::permutation::STACK;
+use crate::permutation::{copying, permuting};
 use crate::{State, SHA3, SHA3_256_RATE, SHA3_512_RATE, SHAKE, SHAKE128_RATE, SHAKE256_RATE};
-use secret_bytes::with_clean_stack;
 
 /// Absorbs `N` messages, each `first` and then its own of `last`, with the
 /// padding, and leaves the states before the permutation that gives output.
 /// `zero` says that the states are all zeroes already.
+///
+/// For use inside [`permuting`], or inside [`copying`] if the messages do not fill a
+/// block. That is why the arrays are not taken by value: they would be in this
+/// function's frame, and the larger they are, the further down the kernels' frames.
 #[inline]
-fn absorb<const RATE: usize, const N: usize>(
+fn absorb_here<const RATE: usize, const N: usize>(
     state: &mut State<N>,
     zero: bool,
-    first: [&[u8]; N],
-    last: [&[u8]; N],
-    domain: u8,
-) {
-    if first[0].len() + last[0].len() < RATE {
-        absorb_blocks::<RATE, N>(state, zero, first, last, domain);
-    } else {
-        with_clean_stack::<STACK, _>(|| absorb_blocks::<RATE, N>(state, zero, first, last, domain));
-    }
-}
-
-#[inline]
-fn absorb_blocks<const RATE: usize, const N: usize>(
-    state: &mut State<N>,
-    zero: bool,
-    first: [&[u8]; N],
-    last: [&[u8]; N],
+    first: &[&[u8]; N],
+    last: &[&[u8]; N],
     domain: u8,
 ) {
     let (first_len, last_len) = (first[0].len(), last[0].len());
@@ -96,10 +84,7 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
     /// Starts anew: stream `j` is the output for `inputs[j]`.
     #[inline]
     pub fn start<const L: usize>(&mut self, inputs: [&[u8; L]; N]) {
-        let inputs = inputs.map(|i| &i[..]);
-        let zero = self.used == usize::MAX;
-        absorb::<RATE, N>(&mut self.state, zero, inputs, [&[]; N], SHAKE);
-        self.used = RATE;
+        self.absorb(&inputs.map(|i| &i[..]), &[&[]; N]);
     }
 
     /// Starts anew: stream `j` is the output for `seed` followed by `last[j]`. The
@@ -110,9 +95,23 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
         seed: &[u8; L],
         last: &[[u8; T]; N],
     ) {
-        let last = last.each_ref().map(|l| &l[..]);
+        self.absorb(&[seed; N], &last.each_ref().map(|l| &l[..]));
+    }
+
+    #[inline]
+    fn absorb(&mut self, first: &[&[u8]; N], last: &[&[u8]; N]) {
+        if first[0].len() + last[0].len() < RATE {
+            copying::<N, _>(|| self.absorb_here(first, last));
+        } else {
+            permuting::<N, _>(|| self.absorb_here(first, last));
+        }
+    }
+
+    /// Starts anew, for use inside [`permuting`] or [`copying`].
+    #[inline]
+    fn absorb_here(&mut self, first: &[&[u8]; N], last: &[&[u8]; N]) {
         let zero = self.used == usize::MAX;
-        absorb::<RATE, N>(&mut self.state, zero, [seed; N], last, SHAKE);
+        absorb_here::<RATE, N>(&mut self.state, zero, first, last, SHAKE);
         self.used = RATE;
     }
 
@@ -125,17 +124,19 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
     ///
     /// If the streams have not been started.
     #[inline]
-    pub fn squeeze<const M: usize>(&mut self, out: [&mut [u8; M]; N]) {
+    pub fn squeeze<const M: usize>(&mut self, mut out: [&mut [u8; M]; N]) {
         assert!(self.used <= RATE, "squeeze before start");
         if M <= RATE - self.used {
-            self.squeeze_blocks(out);
+            copying::<N, _>(|| self.squeeze_here(&mut out));
         } else {
-            with_clean_stack::<STACK, _>(|| self.squeeze_blocks(out));
+            permuting::<N, _>(|| self.squeeze_here(&mut out));
         }
     }
 
+    /// The same, for use inside [`permuting`], or inside [`copying`] if the output does
+    /// not need another block. As for [`absorb_here`], the array stays outside.
     #[inline]
-    fn squeeze_blocks<const M: usize>(&mut self, mut out: [&mut [u8; M]; N]) {
+    fn squeeze_here<const M: usize>(&mut self, out: &mut [&mut [u8; M]; N]) {
         let mut done = 0;
         while done < M {
             if self.used == RATE {
@@ -184,14 +185,27 @@ fn hash<const RATE: usize, const N: usize, const L: usize, const LEN: usize>(
     mut out: [&mut [u8; LEN]; N],
 ) {
     let mut state = State::<N>::new();
-    let inputs = inputs.map(|i| &i[..]);
-    with_clean_stack::<STACK, _>(|| {
-        absorb_blocks::<RATE, N>(&mut state, true, inputs, [&[]; N], SHA3);
+    let (inputs, nothing) = (inputs.map(|i| &i[..]), [&[][..]; N]);
+    permuting::<N, _>(|| {
+        absorb_here::<RATE, N>(&mut state, true, &inputs, &nothing, SHA3);
         state.permute_here();
+        for (j, out) in out.iter_mut().enumerate() {
+            state.read(j, 0, *out);
+        }
     });
-    for (j, out) in out.iter_mut().enumerate() {
-        state.read(j, 0, *out);
-    }
+}
+
+#[inline]
+fn xof<const RATE: usize, const N: usize, const L: usize, const M: usize>(
+    inputs: [&[u8; L]; N],
+    mut out: [&mut [u8; M]; N],
+) {
+    let mut streams = XofBatch::<RATE, N>::new();
+    let (inputs, nothing) = (inputs.map(|i| &i[..]), [&[][..]; N]);
+    permuting::<N, _>(|| {
+        streams.absorb_here(&inputs, &nothing);
+        streams.squeeze_here(&mut out);
+    });
 }
 
 /// SHA3-256 of each input.
@@ -215,9 +229,7 @@ pub fn shake128_batch<const N: usize, const L: usize, const M: usize>(
     inputs: [&[u8; L]; N],
     out: [&mut [u8; M]; N],
 ) {
-    let mut streams = Shake128Batch::<N>::new();
-    streams.start(inputs);
-    streams.squeeze(out);
+    xof::<SHAKE128_RATE, N, L, M>(inputs, out);
 }
 
 /// The first `M` bytes of SHAKE256 of each input.
@@ -225,7 +237,5 @@ pub fn shake256_batch<const N: usize, const L: usize, const M: usize>(
     inputs: [&[u8; L]; N],
     out: [&mut [u8; M]; N],
 ) {
-    let mut streams = Shake256Batch::<N>::new();
-    streams.start(inputs);
-    streams.squeeze(out);
+    xof::<SHAKE256_RATE, N, L, M>(inputs, out);
 }

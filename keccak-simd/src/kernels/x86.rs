@@ -12,6 +12,7 @@ unsafe impl AnyBits for __m512i {}
 
 /// Four states, one in each 64-bit lane of a 256-bit register.
 pub(super) mod avx2 {
+    use super::super::clear::after_avx2 as clear_registers;
     use super::super::{cast, lanes, set_lanes, PI, RHO, ROUND_CONSTANTS};
     use core::arch::x86_64::*;
 
@@ -93,6 +94,7 @@ macro_rules! avx512 {
      $ternlog:ident, $rol:ident, $xor:ident, $splat:ident) => {
         #[doc = concat!(stringify!($w), " states with AVX-512.")]
         pub(super) mod $name {
+            use super::super::clear::after_avx512 as clear_registers;
             use super::super::{cast, lanes, set_lanes, PI, RHO, ROUND_CONSTANTS};
             use core::arch::x86_64::*;
 
