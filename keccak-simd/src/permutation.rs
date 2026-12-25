@@ -37,7 +37,9 @@ pub(crate) const PI: [usize; 25] = {
 /// about 1.2 kB, and of 1.8 kB without LTO; above it is that of the function which
 /// copies the bytes. That one must not grow with the number of states, which can be
 /// any: what is as large as that, arrays of slices as well, stays with the caller,
-/// and only references to it go into [`permuting`] and [`copying`].
+/// and only references to it go into [`permuting`] and [`copying`]. The one exception
+/// is for up to eight states: where they are squeezed word by word, the array of what
+/// is left to write in each output is in that frame, 128 bytes at most.
 ///
 /// That it is enough is for `tests/residue.rs` to say.
 const STACK: usize = 4096;

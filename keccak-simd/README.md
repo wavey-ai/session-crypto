@@ -121,12 +121,24 @@ Absorbing and squeezing stay lane by lane, but whole words are copied as words.
 A version that transposed 8 by 8 or 4 by 4 words in vector registers and stored
 whole vectors was slower on both machines (stores across cache lines into the
 504-byte blocks of ML-KEM are the likely reason, not confirmed) and was taken out.
-Whole words squeezed from up to eight states go word by word, the word of every
-state in turn, where they lie next to each other: state by state, a build for
-AVX-512 made gather instructions of it, and four streams of SHAKE128 took 2,929
-cycles on Zen 5 against 2,817 (2,730 against 2,670 for any x86-64). For more than
-eight states it stays state by state: the other way, thirty streams took 31,470
-cycles against 22,588, and its frame would grow with the number of states.
+Whole words are squeezed word by word, the word of every state in turn, where they
+lie next to each other, if there are two to eight states and more than 64 bytes a
+call; else state by state. On Zen 5 word by word took ×0.79 to ×1.03 the cycles of
+state by state for calls of 72 bytes to 8 kB (the least for eight states; more than
+×1.01 only for five), and on Zen 3 ×0.91 to ×1.01 (shared, indicative). But for calls
+of 16, 32 and 64 bytes it took up to ×1.75 on Zen 5, with fewer instructions: the
+processor waits for loads. Why is not known; it is the size of a call that matters, not
+how far apart the outputs are. For 24, 40, 48 and 56 bytes word by word would be better
+as well, ×0.77 to ×0.96 for four to eight states. They stay state by state, a little
+faster than they were: nothing here squeezes so few, and what the compiler makes of a
+loop of at most eight words, which it unrolls, varies too much to rely on. For thirty
+states word by word took 31,470 cycles against 22,588, and its frame would grow with
+the number of states.
+
+The two ways are functions of their own. A first version (431c2d6), word by word for
+every size and with both ways in one function, made squeezing 16, 32 or 64 bytes from 4
+to 8 states up to 1.70 times as slow as it had been, and 8 bytes from 32 states 1.66
+times; an independent review found that, not the tests of its author.
 
 What a single input costs besides the permutations is mostly wiping: 2,048 bytes of
 stack after every operation on it that permutes (39 cycles on Zen 5, 70 to 87 on Zen
@@ -155,25 +167,30 @@ Zen 5; it was left out.
   branches are the round counter and bounds checks of public indices, as read in
   the compiled code of every kernel on x86-64 (scalar, BMI, AVX2, AVX-512 ×2, ×4,
   ×8, all instantiations) and on AArch64 (scalar, NEON); no division. The functions
-  for states stored by themselves (25 December 2026) were checked so in builds for
-  any x86-64 and for Zen 5, by a script over the disassembly: one conditional jump
-  each, the round counter, and no indexed address but the round constants', at the
-  counter; the strided ones have as many as before (26 or 51: the counter and the
+  for states stored by themselves were read so twice, by the author and in a review
+  (25 December 2026, builds for any x86-64, for Zen 5 and for AArch64): one
+  conditional jump each, the round counter, and no indexed address but the round
+  constants', at the counter. The strided ones have 26 or 51: the counter and the
   checks of the lanes before the rounds, as they are written back without being
-  checked again). Not read on AArch64, where only the scalar kernel got such a
-  function.
+  checked again.
+- `tests/trace.rs` has the processor run the best kernels it has one instruction
+  after the other, for 1 to 9 states, single inputs, and batches squeezed both ways:
+  the same instructions, addresses and flags at conditional jumps for six secrets. On
+  a processor with AVX-512 that is every AVX-512 kernel; a branch on a word of the
+  states planted in each of them was found (nothing else in this crate had noticed it
+  in those for two and four states by themselves). It is for x86-64 Linux, and for
+  builds without gather instructions, whose addresses it cannot tell.
 - valgrind finds nothing in the scalar, BMI and AVX2 kernels (`tests/memcheck.rs`,
   and `memcheck_every_set` in the library, which runs each set of kernels;
   `tools/memcheck.sh` runs both). valgrind 3.25 has no AVX-512. NEON was not run
   under valgrind (no AArch64 Linux machine).
-- AVX-512: the compiled kernels were read, see above; and in a review the library was run
-  one instruction at a time, outside this repository, with four different secrets, in
-  four builds on Zen 5 (thin LTO, none, x86-64-v4, and Rust 1.92 for that processor
-  with fat LTO). All took the same instructions and the same addresses, about 0.5
-  million instructions each.
+- AVX-512: `tests/trace.rs`, and the compiled kernels were read, see above. In an
+  earlier review the library was also run one instruction at a time outside this
+  repository, in four builds on Zen 5 (thin LTO, none, x86-64-v4, and Rust 1.92 for
+  that processor with fat LTO), with the same result.
 - Built for a processor with AVX-512 (`-C target-cpu`), the copying in and out of
-  states has gather and scatter instructions (absorbing, and squeezing more than
-  eight states). Their indices are multiples of a counter, or constants, and not
+  states has gather and scatter instructions (absorbing, and squeezing state by
+  state). Their indices are multiples of a counter, or constants, and not
   secret.
 - The kernels that are given a stride and a place put those on the stack, through
   `core::hint::black_box`, after the rounds (`forget_place`). They say where the
@@ -184,7 +201,8 @@ Zen 5; it was left out.
   copying only. The deepest kernel, AVX-512 ×8, has a frame of 1.2 kB, and of 1.8 kB
   in a build without LTO; the functions above it have up to about 450 bytes. That does
   not grow with the number of states: arrays that do are passed by reference, and are
-  the caller's.
+  the caller's, but for one of at most eight slices (128 bytes) where words are
+  squeezed word by word.
 - `tests/residue.rs` looks for what differs on the stack after the same operation on
   two secrets, and checks that no operation went further down than what it wipes. It
   tries 1 to 17 states, 24, 30, 32 and 56, with inputs shorter than a block, as long
@@ -205,10 +223,14 @@ Zen 5; it was left out.
   restore (`src/kernels/clear.rs`). Without that, a signal that comes afterwards, or a
   panic that is caught, writes nearly all of the last states to memory that nobody
   wipes, and from a whole state the input can be computed back. Until 25 December 2026
-  that left out x18 on AArch64 everywhere, as it belongs to the system on Apple's; on
-  Linux the compiler uses it, the scalar kernel did 27 times, and under qemu-user
+  that left out x18 on AArch64 everywhere. It belongs to the system on Apple's,
+  Windows, Android and some others; elsewhere, on Linux and FreeBSD for example, the
+  compiler uses it, the scalar kernel did 27 times, and under qemu-user
   `tests/residue.rs` found words of the states in the frame of a signal (test
-  `registers`, in the commit before as well). It is cleared on Linux now. What
+  `registers`). It is cleared now wherever the compiler may use it: the list of the
+  systems where it may not is that of rustc, compared for all of its 59 targets for
+  AArch64, and where one is missing the crate does not compile. On FreeBSD the
+  compiled code was read, no test was run. What
   remains: words of the output that were copied after the last permutation, and words
   of the input after `absorb` or `start` with less than a block, are still in
   registers when the function returns. A signal that comes *during* an operation saves
@@ -335,6 +357,12 @@ the commit before.
 Blood has no four-at-once function. A second run of all of it, in another job,
 gave the same medians within 0.5%.
 
+Measured again with the second change (how words are squeezed), 12 layouts: Blood
+×1.034 and ×1.030 for 32 bytes, ×1.138 and ×1.094 for 1184, ×1.097 and ×1.070 for
+SHAKE128 (users, native). libcrux's four at once, native, in three runs: ×1.033
+[1.003..1.043], ×1.030 [0.944..1.034] and ×1.033 [1.011..1.049]. So that lead is about
+3%, and in one layout of one run it was not there.
+
 On Zen 3 (EPYC 7713), the shared build machine, with `RB_QUIET=1` (a core of its
 own, other work on the machine, load 11 then), the same programs as built for
 users, 12 layouts:
@@ -368,6 +396,17 @@ given.
   row faster.
 - Batches of SHAKE128 (840 bytes each) of 1, 2, 3, 5 to 11, 13, 17 and 30
   states, three runs on the Zen 5 Linode: ×0.809 to ×0.927.
+- Squeezing 8 to 136 bytes a call and one-shot SHAKE256 of 33 bytes to 32, 64 and
+  136, for 1 to 9, 16 and 32 states, as it is now (words copied one way or the other
+  by the size of a call, see above): 6 layouts, 3 rounds on the Zen 5 Linode, every one
+  of 231 cases faster, ×0.73 to ×0.98, and built for Zen 5 as well, ×0.75 to ×0.98;
+  so were calls of 192 bytes to 8 kB, and outputs 128 bytes to 4 kB apart (3
+  layouts, ×0.70 to ×0.91). On Zen 3 (shared, 24 runs, the lowest quarter) ×0.80 to
+  ×0.98.
+- With this second change, 6 layouts and 3 rounds on the Zen 5 Linode: ML-KEM-768
+  ×0.900 to ×0.913 for all that hashes but encapsulating again with the expanded key,
+  ×0.948; ML-DSA-65 ×0.967 to ×0.984. The figures below are of the first version
+  (431c2d6), one build each.
 - ML-KEM-768 (`ml-kem-simd`, its `examples/speed`), 10 runs on the Zen 5 Linode:
   generating 4,878 → 4,464 ns (×0.915), encapsulating 4,200 → 3,938 (×0.938),
   decapsulating 3,222 → 2,990 (×0.928), reading a key ×0.909, encapsulating again
@@ -395,6 +434,7 @@ given.
   set of kernels for 1 to 25 states; batches against single inputs, also after other
   inputs and with output taken from the middle of a word.
 - That the best kernels a processor has are the ones that are used.
+- `tests/trace.rs`, `tests/memcheck.rs` and `tests/residue.rs`: see "Secrets".
 - The kernels write their lanes back without checking the range again
   (`set_lanes`); in the debug build of the tests the standard library checks it
   all the same (its checks of `get_unchecked_mut`).
