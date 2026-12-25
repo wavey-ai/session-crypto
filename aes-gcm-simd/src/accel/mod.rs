@@ -42,8 +42,9 @@ const CLEANED: usize = 2048;
 /// How many bytes of the stack key setup may have used, which `setup` overwrites
 /// before it returns: what the deepest of these kernels needs with room to spare
 /// (`tests/residue.rs` finds what a deeper one leaves behind), more in builds
-/// with debug assertions. It costs as much as a `memset` of this size, once per
-/// key.
+/// with debug assertions. With the overwriting taken out, they went 664 bytes down at
+/// most in 23 release builds for x86-64 and AArch64 (`opt-level` "z" without LTO, with
+/// Rust 1.92). It costs as much as a `memset` of this size, once per key.
 const SETUP_STACK: usize = if cfg!(debug_assertions) {
     16 * 1024
 } else {
