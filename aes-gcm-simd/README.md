@@ -242,9 +242,11 @@ The round keys come from `AESKEYGENASSIST` (as in Gueron's white paper on AES-NI
 instead of the S-box circuit, and only what a kernel's setup can have put on the
 stack is overwritten (1 KiB, not 16 KiB). The two `vaes-vpclmulqdq` kernels compute
 16 powers of the hash key, the AVX-512 one four more, where the others compute 8;
-that is the most likely cause of what remains (not measured apart). Sealing and opening cost the same as at
-e91f511 with every kernel with AES instructions, at 48, 188, 512, 1316 and 1448
-bytes (one instruction fewer, cycles within the ranges).
+that is the most likely cause of what remains (not measured apart). Sealing and
+opening need no more instructions than at e91f511 with any kernel with AES
+instructions, at 48, 188, 512, 1316 and 1448 bytes (seal one fewer, open the same;
+counted on the 64-core Zen 5 build machine, users' build), and the cycles measured
+(seal at all five sizes, open at 48 and 1316 bytes) lay within each other's ranges.
 
 ## What was checked
 
