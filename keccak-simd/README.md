@@ -45,9 +45,15 @@ with three lanes of four unused.
 
 The scalar kernel computes the parity of the columns for the next round while
 each lane is made, in a register (`round_with_parity!`): 3% fewer instructions
-there; the vector kernels do not, because with `vpternlogq` the parity is two
-instructions a column anyway. This is an old idea in Keccak software; it was
-written here from the definition of theta, and no paper is at hand for it.
+on x86-64 (354 instead of 364 in the loop with BMI, 494 instead of 509 without),
+none fewer on AArch64 (299 instead of 297). Timed against each other on Zen 3,
+in one job, five runs of each in turn, the two were level (5,548 against 5,583 ns
+for SHA3-256 of 1184 bytes, 663 against 653 for SHA3-512 of 33; the machine was
+so busy that both were 50% slower than in the table below). The vector kernels
+do not, because with `vpternlogq` the parity is two instructions a column anyway
+and carrying it cost AVX-512 6 instructions a loop. This is an old idea in Keccak
+software; it was written here from the definition of theta, and no paper is at
+hand for it.
 
 A kernel for five states on AVX2, four in vectors and one in general registers
 in the same stream of instructions (the idea of Becker and Kannwischer, "Hybrid
@@ -102,8 +108,8 @@ of the first commit:
 
 Instructions in the loop of two rounds, read in the compiled code: scalar 494,
 scalar BMI 354, AVX2 ×4 about 440, AVX-512 230 (×2, ×4 and ×8 alike) on x86-64;
-NEON ×2 150 and scalar 297 (before the parity was carried) on AArch64. Twelve
-times that is one permutation, of 1, 4, 8, 2 states.
+NEON ×2 150 and scalar 299 on AArch64. Twelve times that is one permutation, of
+1, 1, 4, 2, 4 or 8, 2 and 1 states.
 
 Timings are **indicative only**: shared machines, with `RB_QUIET=1` (8 cores that
 no other build uses, but other work on the machine), best of two runs, nanoseconds.
@@ -146,13 +152,10 @@ Zen 3 (EPYC 7713, AVX2):
 
 On Zen 3, OpenSSL (about 17%) and libcrux's portable code (about 12%) are faster
 for a single input: the scalar kernel is the weak part there. The four-way
-kernels are level with libcrux's. These numbers were taken while the machines
-were busy (load averages of 50 to 90); the same code varied by up to 40% between
-runs on Zen 3.
-
-The scalar kernel's time was measured with the parity computed at the start of
-the round; the 3% fewer instructions of carrying it have not been timed, because
-the machines were too busy to tell.
+kernel is about level with libcrux's, which is ahead by up to 14% in some rows
+(the noise of ML-KEM). These numbers were taken while the machines were busy
+(load averages of 50 to 110); the same code varied by up to 40% between runs on
+Zen 3. They were taken before the parity was carried, see above.
 
 ## Checks
 
