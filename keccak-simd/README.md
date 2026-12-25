@@ -41,7 +41,7 @@ it may be given). As measured on the build machines:
 
 A lone state goes into a 128-bit register of AVX-512 rather than into general
 registers because that was faster on Zen 5 (about 240 against 300 ns, indicative),
-with three lanes of four unused.
+with one of its two lanes unused.
 
 The scalar kernel computes the parity of the columns for the next round while
 each lane is made, in a register (`round_with_parity!`): 3% fewer instructions
@@ -108,8 +108,8 @@ of the first commit:
 
 Instructions in the loop of two rounds, read in the compiled code: scalar 494,
 scalar BMI 354, AVX2 ×4 about 440, AVX-512 230 (×2, ×4 and ×8 alike) on x86-64;
-NEON ×2 150 and scalar 299 on AArch64. Twelve times that is one permutation, of
-1, 1, 4, 2, 4 or 8, 2 and 1 states.
+NEON ×2 150 and scalar 299 on AArch64. Twelve times that is one permutation of
+as many states as the kernel takes.
 
 Timings are **indicative only**: shared machines, with `RB_QUIET=1` (8 cores that
 no other build uses, but other work on the machine), best of two runs, nanoseconds.
