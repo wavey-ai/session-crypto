@@ -55,7 +55,7 @@
 //! GHASH-domain register layout: as in `x86.rs`, each 128-bit lane by itself.
 
 use super::gcm::{self, fresh, Backend, KeyData, POLY, POWERS};
-use super::x86::{pin_zmm, square, Vaes256};
+use super::x86::{load_halves, pin_zmm, square, Vaes256};
 use crate::kernel::{bit_lengths, Imp, Nonce, Ops, Store};
 use core::arch::x86_64::*;
 
@@ -179,6 +179,33 @@ unsafe fn first_bytes(n: usize) -> __mmask64 {
     // SAFETY: register-only. BZHI looks at the low 8 bits of the index and
     // leaves its operand as it is from 64 on.
     unsafe { _bzhi_u64(!0, n as u32) }
+}
+
+/// Loads the first `n` bytes at `p`, `n <= 64`, of associated data, followed by
+/// zeroes.
+///
+/// A header of 16 or 24 bytes, as wavey-rt has them, is loaded eight bytes at a
+/// time: the masked load would wait if the caller has only just written it, with
+/// more than one store ([`Backend::x_load_header`]).
+///
+/// # Safety
+///
+/// AVX-512F, AVX-512BW, BMI2; `p` valid for reads of `n` bytes.
+#[inline(always)]
+unsafe fn load_header(p: *const u8, n: usize) -> __m512i {
+    debug_assert!(n <= BYTES);
+    // SAFETY: 24 or 16 bytes from `p` if `n` is that; the mask covers `n` bytes
+    // and nothing else.
+    unsafe {
+        match n {
+            24 => _mm512_zextsi256_si512(_mm256_inserti128_si256::<1>(
+                _mm256_zextsi128_si256(load_halves(p)),
+                _mm_loadl_epi64(p.add(16).cast()),
+            )),
+            16 => _mm512_zextsi128_si512(load_halves(p)),
+            _ => _mm512_maskz_loadu_epi8(first_bytes(n), p.cast()),
+        }
+    }
 }
 
 /// Loads `V` vectors.
@@ -389,15 +416,15 @@ impl Sums {
 /// AVX-512F, AVX-512BW, BMI2, VPCLMULQDQ.
 #[inline(always)]
 unsafe fn ghash_aad(k: &KeyData, aad: &[u8]) -> __m512i {
-    // SAFETY: the mask covers the bytes that are left and nothing else. Lanes
-    // past the last block are zero.
+    // SAFETY: loads the bytes that are left and nothing else. Lanes past the last
+    // block are zero.
     unsafe {
         let (mut p, mut rem) = (aad.as_ptr(), aad.len());
         let mut y = _mm512_setzero_si512();
         // More than one vector is rare: the wire has 24 bytes.
         while rem > 0 {
             let n = rem.min(BYTES);
-            let x = reverse(_mm512_maskz_loadu_epi8(first_bytes(n), p.cast()));
+            let x = reverse(load_header(p, n));
             let mut sums = Sums::zero();
             sums.mul(xor(x, y), powers(k, n.div_ceil(16)));
             y = _mm512_zextsi128_si512(sums.total());
@@ -716,17 +743,13 @@ unsafe fn short<const V: usize, const OPEN: bool>(
     dst: *mut u8,
     len: usize,
 ) -> __m128i {
-    // SAFETY: the mask covers `aad` and nothing else. The first block of the
-    // associated data is `a + n + 1 <= 16` blocks from the end; the fourth
-    // lane is free for the lengths, with `H^1`.
+    // SAFETY: `aad` is at most 48 bytes. Its first block is `a + n + 1 <= 16` blocks
+    // from the end; the fourth lane is free for the lengths, with `H^1`.
     unsafe {
         let (aad_bits, bits) = bit_lengths(aad.len(), len);
         let lengths = Generic::x_from_limbs(aad_bits, bits);
         let blocks = aad.len().div_ceil(16) + len.div_ceil(16) + 1;
-        let x = reverse(_mm512_maskz_loadu_epi8(
-            first_bytes(aad.len()),
-            aad.as_ptr().cast(),
-        ));
+        let x = reverse(load_header(aad.as_ptr(), aad.len()));
         let mut sums = Sums::zero();
         sums.mul(
             _mm512_inserti32x4::<3>(x, lengths),

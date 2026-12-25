@@ -242,6 +242,18 @@ pub(super) unsafe trait Backend {
     unsafe fn x_zero() -> Self::X;
     /// Loads 16 bytes from `p` (any alignment).
     unsafe fn x_load(p: *const u8) -> Self::X;
+    /// The same for associated data, as a rule a header that the caller has only
+    /// just written. A processor passes a store that is still on its way to the
+    /// cache on to a load if that one store covers all that is loaded; if not, the
+    /// load waits, on Zen 5 long enough to cost a small packet as much again. So
+    /// x86 loads two times eight bytes: a header written in words of eight bytes, or
+    /// copied in larger pieces, does not make it wait. (Not measured on AArch64,
+    /// where `STP` writes 16 bytes with one store.)
+    #[inline(always)]
+    unsafe fn x_load_header(p: *const u8) -> Self::X {
+        // SAFETY: the caller's contract.
+        unsafe { Self::x_load(p) }
+    }
     /// Stores 16 bytes to `p` (any alignment).
     unsafe fn x_store(p: *mut u8, x: Self::X);
     unsafe fn x_xor(a: Self::X, b: Self::X) -> Self::X;
@@ -544,8 +556,9 @@ unsafe fn store_partial<B: Backend>(p: *mut u8, x: B::X, n: usize) {
     }
 }
 
-/// One GHASH group: the `rem` bytes at `p` as `t` blocks, `1 <= t <= 8`, the
-/// last zero-padded if it is partial. Any bytes after `16 * t` are ignored.
+/// One GHASH group of associated data: the `rem` bytes at `p` as `t` blocks,
+/// `1 <= t <= 8`, the last zero-padded if it is partial. Any bytes after `16 * t`
+/// are ignored.
 ///
 /// # Safety
 ///
@@ -568,7 +581,7 @@ unsafe fn ghash_group<B: Backend>(
         for i in 0..t {
             let left = rem - 16 * i;
             let block = if left >= 16 {
-                B::x_load(p.add(16 * i))
+                B::x_load_header(p.add(16 * i))
             } else {
                 load_partial::<B>(p.add(16 * i), left)
             };

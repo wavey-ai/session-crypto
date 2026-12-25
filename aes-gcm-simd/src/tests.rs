@@ -1005,6 +1005,16 @@ fn self_test_covers_every_route_of_the_512_bit_kernel() {
         has(&format!("short={short}: no AAD"), &|r| {
             r.short == short && r.aad == 0
         });
+        // A header of 16 or 24 bytes is loaded in pieces, any other length with a
+        // mask.
+        for aad in [16, 24] {
+            has(&format!("short={short}: {aad} bytes of AAD"), &|r| {
+                r.short == short && r.aad == aad
+            });
+        }
+        has(&format!("short={short}: AAD under a mask"), &|r| {
+            r.short == short && ![0, 16, 24].contains(&(r.aad % 64))
+        });
     }
     // The end is one GHASH group or two, and the state it starts from is that
     // of the AAD or the four lanes of a chunk.
