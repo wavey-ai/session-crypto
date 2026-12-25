@@ -108,14 +108,33 @@ impl Report {
         call: impl FnMut(&Secret),
     ) {
         let mut left = left_behind(secrets(), call);
-        // The number of the thread, which is another each time, where a signal came.
-        let is_small = |l: &Left| l.bytes.iter().all(|b| u64::from_le_bytes(*b) >> 32 == 0);
-        left.retain(|l| !allowed(l) && !is_small(l));
+        left.retain(|l| !allowed(l));
         self.cases += 1;
         if let Some(first) = left.first() {
             self.found
                 .push(format!("{what}: {} words, first {first:?}", left.len()));
         }
+    }
+
+    /// The same for a `call` that ends with [`save_registers`]. With the registers the
+    /// system writes numbers of its own, which are others each time. Where something
+    /// differs after the same secret twice is not looked at; and neither are two words that
+    /// differ in their lower 47 bits only, as two addresses do, of the threads' own memory
+    /// here, also when they are masked (macOS). Of two words of a state one pair in 2^17
+    /// does so.
+    fn nothing_saved_but(
+        &mut self,
+        what: &str,
+        allowed: impl Fn(&Left) -> bool,
+        mut call: impl FnMut(&Secret),
+    ) {
+        let same = left_behind([secrets()[0]; 2], &mut call);
+        let is_address = |l: &Left| {
+            let [a, b] = l.bytes.map(u64::from_le_bytes);
+            (a ^ b) >> 47 == 0
+        };
+        let is_other = |l: &Left| same.iter().any(|s| s.depth == l.depth);
+        self.nothing_left_but(what, |l| allowed(l) || is_address(l) || is_other(l), call);
     }
 
     /// `call`, whose last wipe is of more than `wiped` bytes, needs no more of the
@@ -397,16 +416,21 @@ fn save_registers() {
 /// output, which were copied last.
 fn registers_after<const N: usize>(report: &mut Report) {
     let mut state = Box::new(State::<N>::new());
-    report.nothing_left(&format!("State<{N}>::permute, then a signal"), |s| {
-        state.clear();
-        for (w, s) in state.words_mut().iter_mut().zip(s.as_chunks::<8>().0) {
-            for w in w {
-                *w = u64::from_le_bytes(*s);
+    let what = format!("State<{N}>::permute, then a signal");
+    report.nothing_saved_but(
+        &what,
+        |_| false,
+        |s| {
+            state.clear();
+            for (w, s) in state.words_mut().iter_mut().zip(s.as_chunks::<8>().0) {
+                for w in w {
+                    *w = u64::from_le_bytes(*s);
+                }
             }
-        }
-        state.permute();
-        save_registers();
-    });
+            state.permute();
+            save_registers();
+        },
+    );
     let last: [[u8; 2]; N] = from_fn(|j| [j as u8, 1]);
     let mut out = Box::new([[0; 160]; N]);
     let outputs = secrets().map(|s| {
@@ -416,7 +440,7 @@ fn registers_after<const N: usize>(report: &mut Report) {
         out.as_flattened().to_vec()
     });
     let is_output = |l: &Left| l.is_part_of([&outputs[0], &outputs[1]]);
-    report.nothing_left_but(
+    report.nothing_saved_but(
         &format!("Shake256Batch<{N}>, then a signal"),
         is_output,
         |s| {
@@ -439,7 +463,7 @@ fn registers() {
         out
     });
     let is_output = |l: &Left| l.is_part_of([&outputs[0], &outputs[1]]);
-    report.nothing_left_but("shake256, then a signal", is_output, |s| {
+    report.nothing_saved_but("shake256, then a signal", is_output, |s| {
         shake256(&[&s[..200]], &mut out);
         save_registers();
     });
