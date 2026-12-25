@@ -227,6 +227,13 @@ mod system {
 mod system {
     use std::io;
 
+    // `BOOL ProcessPrng(PBYTE pbData, SIZE_T cbData)` in BCryptPrimitives.dll, says
+    // Microsoft ("ProcessPrng function", learn.microsoft.com/windows/win32/seccng).
+    // There is no import library for it, hence `raw-dylib`. On x86, and only there, a
+    // `system` function is looked for as `ProcessPrng@8`; it is exported without the
+    // suffix, which `import_name_type` is for, and that is an error for any other
+    // processor ("External blocks" in the Rust reference). So there have to be two
+    // attributes, and they look alike in everybody's code: getrandom has the same.
     #[cfg_attr(
         target_arch = "x86",
         link(
@@ -239,7 +246,7 @@ mod system {
         not(target_arch = "x86"),
         link(name = "bcryptprimitives", kind = "raw-dylib")
     )]
-    // SAFETY: as documented; a `BOOL` is an `i32`.
+    // SAFETY: as documented; a `BOOL` is an `i32`, a `SIZE_T` a `usize`.
     unsafe extern "system" {
         fn ProcessPrng(bytes: *mut u8, len: usize) -> i32;
     }
