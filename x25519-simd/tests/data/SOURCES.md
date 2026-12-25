@@ -4,14 +4,13 @@
 
 `rfc7748.rsp` has the test vectors of RFC 7748, "Elliptic Curves for Security"
 (A. Langley, M. Hamburg, S. Turner, January 2016), sections 5.2 and 6.1, written
-out as `name = value` lines. No copy of the RFC was fetched: they were written
-down from memory on 25 December 2026, and every one of them was then computed
-again with OpenSSL 4.1.0 (EVP_PKEY_derive, through ctypes) on a build machine: the
-two single vectors, the keys and the shared secret of section 6.1, and the
-iterations after 1, 1000 and 1,000,000 steps. Two values written down at first were
-wrong in a few digits (the second single vector and the millionth iteration); the
-file has OpenSSL's, which are also what this crate computes. Compare them with the
-RFC before relying on this file.
+out as `name = value` lines: the two single vectors, the iterations after 1, 1000 and
+1,000,000 steps, and the keys and the shared secret of section 6.1.
+
+All 14 values were compared with the text of the RFC on 25 December 2026 and are in it,
+digit for digit: <https://www.rfc-editor.org/rfc/rfc7748.txt>, SHA-256
+`279ca0ecc5e92e2962e27b846986aeb74729d9dd34bd4a04a362f80dcb596ad3`. OpenSSL 4.1.0
+computes the same ones (EVP_PKEY_derive, through ctypes, on a build machine).
 
 Licence: the RFC is © IETF Trust and the persons identified as its authors,
 under the IETF Trust's Legal Provisions Relating to IETF Documents; its code

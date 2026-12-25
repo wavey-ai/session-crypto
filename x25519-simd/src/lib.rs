@@ -34,8 +34,21 @@
 //! | all others | one number, 64-bit multiplications | `field.rs` |
 //!
 //! The fixed base is always the last kind. All of it is constant time: no branch,
-//! address or division depends on a secret, and no secret is left on the stack once
-//! a function has returned. What has been checked, and how, is in the README.
+//! address or division depends on a secret. In an optimised build no secret is left on
+//! the stack or, on x86-64 and AArch64, in a register once a function has returned. What
+//! has been checked, and how, is in the README.
+//!
+//! **An unoptimised build leaves secrets on the stack**, as the functions need many times
+//! as much of it as is wiped. Cargo takes the profile from the workspace that is built,
+//! not from this one, so whoever uses this crate and also runs debug builds with keys that
+//! matter should have this in their own `Cargo.toml`:
+//!
+//! ```toml
+//! [profile.dev.package.x25519-simd]
+//! opt-level = 2
+//! [profile.dev.package.secret-bytes]
+//! opt-level = 2
+//! ```
 
 mod edwards;
 mod field;
@@ -57,7 +70,7 @@ mod reference;
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 mod tens;
 
-use secret_bytes::{memcheck, with_clean_stack, Mask, RandomError, Secret};
+use secret_bytes::{memcheck, wipe_registers, with_clean_stack, Mask, RandomError, Secret};
 
 /// The length of keys and of the shared secret.
 pub const LEN: usize = 32;
@@ -75,8 +88,9 @@ impl core::fmt::Display for AllZero {
 
 impl std::error::Error for AllZero {}
 
-/// How much of the stack the work takes at most, and is wiped afterwards. The tests
-/// in `tests/residue.rs` find out whether that is enough.
+/// How much of the stack is wiped after the work: more than it takes in an optimised
+/// build, which is less than 4 KiB. `tests/residue.rs` finds out whether it is enough.
+/// Without optimisation it is not: there the AVX2 ladder takes 257 KiB.
 const STACK: usize = 8192;
 
 /// The scalar of RFC 7748, section 5: the lowest three bits cleared, the highest
@@ -99,6 +113,7 @@ pub fn public_key(secret: &[u8; LEN], public: &mut [u8; LEN]) {
         secret_bytes::wipe(&mut scalar);
         secret_bytes::wipe(&mut u);
     });
+    wipe_registers();
     // It was made from the secret, and it is what is sent to everybody.
     memcheck::mark_public(public);
 }
@@ -168,7 +183,7 @@ impl core::fmt::Debug for SecretKey {
 /// interface.
 #[doc(hidden)]
 pub mod kernel {
-    use super::{clamp, field, ladder, with_clean_stack, AllZero, Mask, STACK};
+    use super::{clamp, field, ladder, wipe_registers, with_clean_stack, AllZero, Mask, STACK};
 
     /// One implementation of the ladder.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,39 +250,56 @@ pub mod kernel {
         shared: &mut [u8; 32],
     ) -> Result<(), AllZero> {
         let u = field::words(peer);
+        // Not what the closure returns: a `bool` in a register can come with other bits of
+        // the last calculation above it, and be put on the stack with them.
+        let mut all_zero = false;
         with_clean_stack::<STACK, _>(|| {
             let mut scalar = [0; 32];
             clamp(secret, &mut scalar);
             let mut k = field::words(&scalar);
-            let mut x = match kernel {
-                Kernel::Scalar => ladder::scalar(&k, &u),
-                #[cfg(target_arch = "x86_64")]
-                Kernel::Avx2 => {
-                    let cpu = crate::lanes::avx2::Cpu::detect().expect("AVX2");
-                    // SAFETY: `cpu` shows that the processor has AVX2.
-                    unsafe { avx2(cpu, &k, &u) }
-                }
-                #[cfg(target_arch = "x86_64")]
-                Kernel::Ifma => {
-                    let cpu = crate::lanes::ifma::Cpu::detect().expect("AVX-512 IFMA");
-                    // SAFETY: `cpu` shows that the processor has what is enabled.
-                    unsafe { ifma(cpu, &k, &u) }
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                _ => panic!("{kernel:?} is not for this processor"),
-            };
+            let mut x = run(kernel, &k, &u);
             field::bytes(&x, shared);
             secret_bytes::wipe(&mut scalar);
             secret_bytes::wipe(&mut k);
             secret_bytes::wipe(&mut x);
+            // All zero or not depends on `peer` alone, so the answer is public. The scalar
+            // is 8·m with 2^251 <= m < 2^252. The point with this u is on the curve or on
+            // its twist, and is the sum of one whose order divides 8, which 8·m makes
+            // vanish, and one whose order is 1 or a prime: about 2^252 + 2^124 on the
+            // curve and 2^253 - 2^125 on the twist (D. J. Bernstein, "Curve25519: new
+            // Diffie-Hellman speed records", PKC 2006, section 3). Both primes are above
+            // m, so that 8·m makes the second vanish only if it is the neutral point
+            // already. The result is zero exactly when the order of the peer's point is
+            // 1, 2, 4 or 8. See the tests in `ladder.rs`.
+            all_zero = Mask::all_zero(shared).declassify();
         });
-        // All zero or not depends on `peer` alone: the scalar is a multiple of 8 and
-        // below the order of the group, so the result is zero exactly when u has an
-        // order of 1, 2, 4 or 8, on the curve or on its twist.
-        if Mask::all_zero(shared).declassify() {
+        wipe_registers();
+        if all_zero {
             return Err(AllZero);
         }
         Ok(())
+    }
+
+    /// The ladder by itself. The scalar need not be clamped.
+    #[inline(always)]
+    pub(crate) fn run(kernel: Kernel, k: &[u64; 4], u: &[u64; 4]) -> [u64; 4] {
+        match kernel {
+            Kernel::Scalar => ladder::scalar(k, u),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => {
+                let cpu = crate::lanes::avx2::Cpu::detect().expect("AVX2");
+                // SAFETY: `cpu` shows that the processor has AVX2.
+                unsafe { avx2(cpu, k, u) }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Ifma => {
+                let cpu = crate::lanes::ifma::Cpu::detect().expect("AVX-512 IFMA");
+                // SAFETY: `cpu` shows that the processor has what is enabled.
+                unsafe { ifma(cpu, k, u) }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            _ => panic!("{kernel:?} is not for this processor"),
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

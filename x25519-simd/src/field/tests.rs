@@ -140,9 +140,8 @@ fn words() {
         assert_eq!(fe.to_words(), reference::reduce(&low));
         assert!(fe.0.iter().all(|l| *l <= super::MASK));
     }
-    // Every number from p - 51 to p + 8191 + 51 with the excess in limb 0, and from
-    // 2^255 - 51 to 2^255 + 8191 + 51 with the excess in limb 4: where the canonical
-    // form is p less, or not.
+    // Every number from p - 51 to p + 8211, with all that is more than p in limb 0, as
+    // far as the type allows: where the canonical form is p less, or not.
     let p_limbs = [
         super::MASK - 18,
         super::MASK,
@@ -150,15 +149,35 @@ fn words() {
         super::MASK,
         super::MASK,
     ];
-    for (limb, base) in [(0, p_limbs[0] - 32), (4, super::MASK - 32)] {
-        for d in 0..=(TIGHT - base) {
-            let mut fe = Fe(p_limbs);
-            if limb == 4 {
-                fe.0[0] = super::MASK;
-            }
-            fe.0[limb] = base + d;
-            assert_eq!(fe.to_words(), value(&fe.0), "{limb} {d}");
-        }
+    let (first, last) = (p_limbs[0] - 51, TIGHT);
+    assert_eq!((p_limbs[0] - first, last - p_limbs[0]), (51, 8211));
+    for l0 in first..=last {
+        let mut fe = Fe(p_limbs);
+        fe.0[0] = l0;
+        assert_eq!(fe.to_words(), value(&fe.0), "{l0:x}");
+    }
+    // Every number from 2^255 - 60 to 2^255 + 199, with the excess in limb 0.
+    let one_more = super::MASK + 1;
+    for d in 0..260 {
+        let mut full = [super::MASK; 5];
+        full[0] = one_more - 60 + d;
+        assert_eq!(Fe(full).to_words(), value(&full), "{d}");
+    }
+    // 2^255 to 2^255 + 199 once more with it in each of the others: 2^51 in that limb,
+    // nothing but the small number below it, and full limbs above.
+    for (small, limb) in (0..200).flat_map(|small| (1..5).map(move |limb| (small, limb))) {
+        let mut l = [0; 5];
+        l[0] = small;
+        l[limb] = one_more;
+        l[limb + 1..].fill(super::MASK);
+        assert_eq!(value(&l), [19 + small, 0, 0, 0]);
+        assert_eq!(Fe(l).to_words(), value(&l), "{small} {limb}");
+    }
+    // The highest limb from 2^51 - 33 to its limit, the others full.
+    for l4 in super::MASK - 32..=TIGHT {
+        let mut full = [super::MASK; 5];
+        full[4] = l4;
+        assert_eq!(Fe(full).to_words(), value(&full), "{l4:x}");
     }
     // All limbs at their limit.
     assert_eq!(Fe([TIGHT; 5]).to_words(), value(&[TIGHT; 5]));
