@@ -109,5 +109,12 @@ mod aarch64 {
             "v24" "v25" "v26" "v27" "v28" "v29" "v30" "v31");
         zeroes!(0u64 => "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10"
             "x11" "x12" "x13" "x14" "x15" "x16" "x17");
+        // Apple, Windows, Android, Fuchsia and OpenHarmony keep this one for themselves,
+        // and `asm!` refuses to name it there. Elsewhere it is one like the others.
+        #[cfg(all(
+            any(target_os = "linux", target_os = "freebsd"),
+            not(target_env = "ohos")
+        ))]
+        zeroes!(0u64 => "x18");
     }
 }
