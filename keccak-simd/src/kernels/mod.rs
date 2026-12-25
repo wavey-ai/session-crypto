@@ -66,6 +66,80 @@ macro_rules! round {
     }};
 }
 
+/// The same, with the parity of the columns of `$a` given in `$c`, which is left
+/// with that of `$e`: each lane goes into it as soon as it is made, while it is
+/// in a register, instead of being loaded again at the start of the next round.
+/// In general registers that saves about 3% of the instructions; with AVX-512,
+/// where the parity of five lanes is two instructions, it costs some.
+macro_rules! round_with_parity {
+    ($a:ident -> $e:ident, $c:ident, $rc:expr) => {{
+        let a = &$a;
+        let c = $c;
+        let d = [
+            theta(c[4], c[1]),
+            theta(c[0], c[2]),
+            theta(c[1], c[3]),
+            theta(c[2], c[4]),
+            theta(c[3], c[0]),
+        ];
+        let e = &mut $e;
+        plane!(a, d, e, 0, 1, 2, 3, 4);
+        e[0] = xor(e[0], $rc);
+        let mut p = [e[0], e[1], e[2], e[3], e[4]];
+        plane!(a, d, e, 5, 6, 7, 8, 9);
+        p = [
+            xor(p[0], e[5]),
+            xor(p[1], e[6]),
+            xor(p[2], e[7]),
+            xor(p[3], e[8]),
+            xor(p[4], e[9]),
+        ];
+        plane!(a, d, e, 10, 11, 12, 13, 14);
+        p = [
+            xor(p[0], e[10]),
+            xor(p[1], e[11]),
+            xor(p[2], e[12]),
+            xor(p[3], e[13]),
+            xor(p[4], e[14]),
+        ];
+        plane!(a, d, e, 15, 16, 17, 18, 19);
+        p = [
+            xor(p[0], e[15]),
+            xor(p[1], e[16]),
+            xor(p[2], e[17]),
+            xor(p[3], e[18]),
+            xor(p[4], e[19]),
+        ];
+        plane!(a, d, e, 20, 21, 22, 23, 24);
+        $c = [
+            xor(p[0], e[20]),
+            xor(p[1], e[21]),
+            xor(p[2], e[22]),
+            xor(p[3], e[23]),
+            xor(p[4], e[24]),
+        ];
+    }};
+}
+
+/// [`rounds!`] with [`round_with_parity!`].
+macro_rules! rounds_with_parity {
+    ($a:ident, $splat:expr) => {{
+        let mut e = $a;
+        let mut c = [
+            xor5($a[0], $a[5], $a[10], $a[15], $a[20]),
+            xor5($a[1], $a[6], $a[11], $a[16], $a[21]),
+            xor5($a[2], $a[7], $a[12], $a[17], $a[22]),
+            xor5($a[3], $a[8], $a[13], $a[18], $a[23]),
+            xor5($a[4], $a[9], $a[14], $a[19], $a[24]),
+        ];
+        for rc in ROUND_CONSTANTS.as_chunks::<2>().0 {
+            round_with_parity!($a -> e, c, $splat(rc[0]));
+            round_with_parity!(e -> $a, c, $splat(rc[1]));
+        }
+        let _ = c;
+    }};
+}
+
 /// Lanes `$k0` to `$k4` of the output, one plane.
 macro_rules! plane {
     ($a:ident, $d:ident, $e:ident, $k0:literal, $k1:literal, $k2:literal, $k3:literal, $k4:literal) => {{

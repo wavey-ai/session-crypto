@@ -1,6 +1,6 @@
 //! One state, in general registers.
 
-use super::{cast, lanes, set_lanes, PI, RHO, ROUND_CONSTANTS};
+use super::{lanes, set_lanes, PI, RHO, ROUND_CONSTANTS};
 
 #[inline(always)]
 fn xor5(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
@@ -29,9 +29,10 @@ fn xor(a: u64, b: u64) -> u64 {
 
 #[inline(always)]
 fn body(flat: &mut [u64], stride: usize, j: usize) {
-    const USED: usize = 1;
     type V = u64;
-    kernel!(1, |rc| rc, flat, stride, j);
+    let mut a: [V; 25] = each_lane!(|i| lanes::<1, 1>(flat, stride, i, j)[0]);
+    rounds_with_parity!(a, |rc| rc);
+    let _: [(); 25] = each_lane!(|i: usize| set_lanes::<1, 1>(flat, stride, i, j, [a[i]]));
 }
 
 /// Permutes state `j`; `USED` is 1.
