@@ -89,7 +89,11 @@ fn results_at_the_limits() {
             let (x, y) = (value(&a, lane), value(&b, lane));
             assert_eq!(value(&product, lane), reference::mul(&x, &y));
             let (t0, t1) = (value(&t, lane & 2), value(&t, lane | 1));
-            let want = if lane % 2 == 0 { reference::add(&t0, &t1) } else { reference::sub(&t0, &t1) };
+            let want = if lane % 2 == 0 {
+                reference::add(&t0, &t1)
+            } else {
+                reference::sub(&t0, &t1)
+            };
             assert_eq!(value(&sums, lane), want);
             let want = match lane {
                 0 => value(&t, 1),

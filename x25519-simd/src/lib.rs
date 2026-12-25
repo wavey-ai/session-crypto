@@ -82,24 +82,21 @@ const STACK: usize = 8192;
 /// The scalar of RFC 7748, section 5: the lowest three bits cleared, the highest
 /// cleared and the one below set.
 #[inline(always)]
-fn clamp(secret: &[u8; 32]) -> [u64; 4] {
-    let mut k = field::words(secret);
-    k[0] &= !7;
-    k[3] &= u64::MAX >> 1;
-    k[3] |= 1 << 62;
-    k
+fn clamp(secret: &[u8; 32], scalar: &mut [u8; 32]) {
+    *scalar = *secret;
+    scalar[0] &= 248;
+    scalar[31] &= 127;
+    scalar[31] |= 64;
 }
 
 /// The public key of a secret key: X25519(secret, 9).
 pub fn public_key(secret: &[u8; LEN], public: &mut [u8; LEN]) {
     with_clean_stack::<STACK, _>(|| {
-        let mut k = field::words(secret);
-        let mut clamped = [0; 32];
-        field::bytes(&clamp(secret), &mut clamped);
-        let mut u = edwards::base_multiple(&clamped);
+        let mut scalar = [0; 32];
+        clamp(secret, &mut scalar);
+        let mut u = edwards::base_multiple(&scalar);
         field::bytes(&u, public);
-        secret_bytes::wipe(&mut k);
-        secret_bytes::wipe(&mut clamped);
+        secret_bytes::wipe(&mut scalar);
         secret_bytes::wipe(&mut u);
     });
     // It was made from the secret, and it is what is sent to everybody.
@@ -171,7 +168,7 @@ impl core::fmt::Debug for SecretKey {
 /// interface.
 #[doc(hidden)]
 pub mod kernel {
-    use super::{clamp, field, ladder, memcheck, with_clean_stack, AllZero, Mask, STACK};
+    use super::{clamp, field, ladder, with_clean_stack, AllZero, Mask, STACK};
 
     /// One implementation of the ladder.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,7 +236,9 @@ pub mod kernel {
     ) -> Result<(), AllZero> {
         let u = field::words(peer);
         with_clean_stack::<STACK, _>(|| {
-            let mut k = clamp(secret);
+            let mut scalar = [0; 32];
+            clamp(secret, &mut scalar);
+            let mut k = field::words(&scalar);
             let mut x = match kernel {
                 Kernel::Scalar => ladder::scalar(&k, &u),
                 #[cfg(target_arch = "x86_64")]
@@ -258,6 +257,7 @@ pub mod kernel {
                 _ => panic!("{kernel:?} is not for this processor"),
             };
             field::bytes(&x, shared);
+            secret_bytes::wipe(&mut scalar);
             secret_bytes::wipe(&mut k);
             secret_bytes::wipe(&mut x);
         });
@@ -267,7 +267,6 @@ pub mod kernel {
         if Mask::all_zero(shared).declassify() {
             return Err(AllZero);
         }
-        let _ = memcheck::ACTIVE;
         Ok(())
     }
 

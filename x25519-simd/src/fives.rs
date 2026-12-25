@@ -21,6 +21,7 @@ use secret_bytes::Mask;
 const M51: u64 = (1 << 51) - 1;
 
 /// The largest limb of [`FiveLimbs`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TIGHT: u64 = (1 << 51) + (1 << 15);
 
 /// 2·p, in limbs that are all larger than [`TIGHT`].
@@ -110,18 +111,44 @@ impl<W: Words> Four for Fives<W> {
         let l0 = zero.plus_low(a0, b0);
         let l1 = zero.plus_low(a0, b1).plus_low(a1, b0);
         let l2 = zero.plus_low(a0, b2).plus_low(a1, b1).plus_low(a2, b0);
-        let l3 = zero.plus_low(a0, b3).plus_low(a1, b2).plus_low(a2, b1).plus_low(a3, b0);
-        let l4 = zero.plus_low(a0, b4).plus_low(a1, b3).plus_low(a2, b2).plus_low(a3, b1).plus_low(a4, b0);
-        let l5 = zero.plus_low(a1, b4).plus_low(a2, b3).plus_low(a3, b2).plus_low(a4, b1);
+        let l3 = zero
+            .plus_low(a0, b3)
+            .plus_low(a1, b2)
+            .plus_low(a2, b1)
+            .plus_low(a3, b0);
+        let l4 = zero
+            .plus_low(a0, b4)
+            .plus_low(a1, b3)
+            .plus_low(a2, b2)
+            .plus_low(a3, b1)
+            .plus_low(a4, b0);
+        let l5 = zero
+            .plus_low(a1, b4)
+            .plus_low(a2, b3)
+            .plus_low(a3, b2)
+            .plus_low(a4, b1);
         let l6 = zero.plus_low(a2, b4).plus_low(a3, b3).plus_low(a4, b2);
         let l7 = zero.plus_low(a3, b4).plus_low(a4, b3);
         let l8 = zero.plus_low(a4, b4);
         let h1 = zero.plus_high(a0, b0);
         let h2 = zero.plus_high(a0, b1).plus_high(a1, b0);
         let h3 = zero.plus_high(a0, b2).plus_high(a1, b1).plus_high(a2, b0);
-        let h4 = zero.plus_high(a0, b3).plus_high(a1, b2).plus_high(a2, b1).plus_high(a3, b0);
-        let h5 = zero.plus_high(a0, b4).plus_high(a1, b3).plus_high(a2, b2).plus_high(a3, b1).plus_high(a4, b0);
-        let h6 = zero.plus_high(a1, b4).plus_high(a2, b3).plus_high(a3, b2).plus_high(a4, b1);
+        let h4 = zero
+            .plus_high(a0, b3)
+            .plus_high(a1, b2)
+            .plus_high(a2, b1)
+            .plus_high(a3, b0);
+        let h5 = zero
+            .plus_high(a0, b4)
+            .plus_high(a1, b3)
+            .plus_high(a2, b2)
+            .plus_high(a3, b1)
+            .plus_high(a4, b0);
+        let h6 = zero
+            .plus_high(a1, b4)
+            .plus_high(a2, b3)
+            .plus_high(a3, b2)
+            .plus_high(a4, b1);
         let h7 = zero.plus_high(a2, b4).plus_high(a3, b3).plus_high(a4, b2);
         let h8 = zero.plus_high(a3, b4).plus_high(a4, b3);
         let h9 = zero.plus_high(a4, b4);
@@ -151,7 +178,10 @@ impl<W: Words> Four for Fives<W> {
         // counts twice, those of i < j are in y and z, those of i = j in x and y.
         let y1 = zero.plus_low(l0_half, f1).plus_high(l0, f0);
         let y2 = zero.plus_low(l0_half, f2);
-        let y3 = zero.plus_low(l0_half, f3).plus_low(l1, f2).plus_high(l1, f1);
+        let y3 = zero
+            .plus_low(l0_half, f3)
+            .plus_low(l1, f2)
+            .plus_high(l1, f1);
         let y4 = zero.plus_low(l0_half, f4).plus_low(l1, f3);
         let y5 = zero.plus_low(l1, f4).plus_low(l2, f3).plus_high(l2, f2);
         let y6 = zero.plus_low(l2, f4);

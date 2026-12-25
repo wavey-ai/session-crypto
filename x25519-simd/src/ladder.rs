@@ -13,8 +13,8 @@ use crate::field::{Fe, Loose};
 use crate::four::Four;
 use secret_bytes::Mask;
 
-/// Bit `i` of the clamped scalar, as RFC 7748 has it: bit 254 is set, bits 0 to 2
-/// and 255 are not, which the caller has seen to.
+/// Bit `i` of the scalar. The ladder reads bits 0 to 254; for X25519 the scalar is
+/// clamped, but it need not be.
 #[inline(always)]
 fn bit(scalar: &[u64; 4], i: usize) -> u64 {
     scalar[i / 64] >> (i % 64) & 1
@@ -49,8 +49,13 @@ pub(crate) fn scalar(k: &[u64; 4], u: &[u64; 4]) -> [u64; 4] {
         x3 = da.add(&cb).square();
         z3 = da.sub(&cb).square().times(&x1);
     }
-    // Bit 0 is not set: the points are where they were at the start.
-    affine(&x2.loose(), &z2.loose())
+    // The last swap of RFC 7748. For a clamped scalar bit 0 is clear and nothing
+    // moves; the table's test uses others.
+    let (mut x, mut z) = (x2.loose(), z2.loose());
+    let swap = Mask::from_bit(swapped);
+    swap.assign(&mut x.0, &x3.0);
+    swap.assign(&mut z.0, &z3.0);
+    affine(&x, &z)
 }
 
 /// The same with four numbers side by side: (x2, z2, x3, z3) in the lanes, and two
@@ -70,8 +75,12 @@ pub(crate) fn four<F: Four>(f: F, k: &[u64; 4], u: &[u64; 4]) -> [u64; 4] {
         points = step(f, points, one_x1, Mask::from_bit(bit ^ swapped));
         swapped = bit;
     }
-    let [x2, z2, _, _] = f.to_scalars(points);
-    affine(&x2, &z2)
+    // The last swap, as in `scalar`.
+    let [mut x, mut z, x3, z3] = f.to_scalars(points);
+    let swap = Mask::from_bit(swapped);
+    swap.assign(&mut x.0, &x3.0);
+    swap.assign(&mut z.0, &z3.0);
+    affine(&x, &z)
 }
 
 /// One step of [`four`]: `swap` says whether the second point is doubled, and

@@ -174,7 +174,12 @@ const fn table() -> [[[u64; 15]; 8]; 32] {
         row = {
             let z = row.z.invert();
             let (x, y) = (row.x.times(&z), row.y.times(&z));
-            Point { x, y, z: Fe::ONE, t: x.times(&y) }
+            Point {
+                x,
+                y,
+                z: Fe::ONE,
+                t: x.times(&y),
+            }
         };
         j += 1;
     }
@@ -193,7 +198,11 @@ const fn table() -> [[[u64; 15]; 8]; 32] {
     while i > 0 {
         i -= 1;
         let point = &points[i / 8][i % 8];
-        let z_inverse = if i == 0 { inverse } else { inverse.times(&products[i - 1]) };
+        let z_inverse = if i == 0 {
+            inverse
+        } else {
+            inverse.times(&products[i - 1])
+        };
         inverse = inverse.times(&point.z);
         let entry = point.entry(&z_inverse).0;
         let mut k = 0;
@@ -261,4 +270,63 @@ pub(crate) fn base_multiple(scalar: &[u8; 32]) -> [u64; 4] {
     let numerator = sum.z.add(&sum.y);
     let denominator = sum.z.sub(&sum.y).tight();
     numerator.mul(&denominator.invert().loose()).to_words()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{digits, Fe, TABLE};
+    use crate::reference;
+
+    /// Every entry of the table is the multiple that it should be: its u-coordinate is
+    /// what the ladder gives for that scalar, and its third number is 2d·x·y.
+    #[test]
+    fn table() {
+        for (j, row) in TABLE.iter().enumerate() {
+            for (m, entry) in row.iter().enumerate() {
+                let limbs = |i: usize| Fe(entry[5 * i..5 * i + 5].try_into().unwrap());
+                assert!(entry.iter().all(|l| *l < 1 << 51));
+                let (plus, minus, xy2d) = (limbs(0), limbs(1), limbs(2));
+                let half = Fe::from_words(&[2, 0, 0, 0]).invert();
+                let y = plus.add(&minus).tight().times(&half);
+                let x = plus.sub(&minus).tight().times(&half);
+                let u = Fe::ONE
+                    .add(&y)
+                    .tight()
+                    .times(&Fe::ONE.sub(&y).tight().invert());
+                // (m + 1)·2^(8j)
+                let mut scalar = [0u64; 4];
+                scalar[j / 8] = (m as u64 + 1) << (8 * (j % 8));
+                let want = crate::ladder::scalar(&scalar, &[9, 0, 0, 0]);
+                assert_eq!(u.to_words(), want, "{j} {m}");
+                assert_eq!(x.times(&y).times(&super::D2).to_words(), xy2d.to_words());
+            }
+        }
+    }
+
+    /// Σ e[i]·16^i is the scalar, and every digit is within -8 to 8.
+    #[test]
+    fn digits_are_right() {
+        let mut state = 3;
+        let mut scalars = vec![[0u8; 32], [0xff; 32], [0x88; 32], [0x77; 32], [0x08; 32]];
+        for _ in 0..2000 {
+            scalars.push(core::array::from_fn(|_| reference::next(&mut state) as u8));
+        }
+        for mut s in scalars {
+            s[31] &= 0x7f;
+            let e = digits(&s);
+            assert!(e.iter().all(|d| (-8..=8).contains(d)));
+            // From the top: v = 16·v + e[i], modulo p, against the bytes.
+            let mut v = [0u64; 4];
+            for d in e.iter().rev() {
+                v = reference::mul(&v, &[16, 0, 0, 0]);
+                let magnitude = [u64::from(d.unsigned_abs()), 0, 0, 0];
+                v = if *d < 0 {
+                    reference::sub(&v, &magnitude)
+                } else {
+                    reference::add(&v, &magnitude)
+                };
+            }
+            assert_eq!(v, reference::reduce(&crate::field::words(&s)));
+        }
+    }
 }

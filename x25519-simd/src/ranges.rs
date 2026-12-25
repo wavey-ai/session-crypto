@@ -47,7 +47,6 @@ impl R {
             hi: u128::from(self.hi) * u128::from(other.hi),
         }
     }
-
 }
 
 impl From<u64> for R {
@@ -60,7 +59,10 @@ impl Add for R {
     type Output = Self;
     #[track_caller]
     fn add(self, other: Self) -> Self {
-        Self::new(self.lo + other.lo, self.hi.checked_add(other.hi).expect("overflow"))
+        Self::new(
+            self.lo + other.lo,
+            self.hi.checked_add(other.hi).expect("overflow"),
+        )
     }
 }
 
@@ -76,7 +78,10 @@ impl Sub for R {
     type Output = Self;
     #[track_caller]
     fn sub(self, other: Self) -> Self {
-        Self::new(self.lo.checked_sub(other.hi).expect("below zero"), self.hi - other.lo)
+        Self::new(
+            self.lo.checked_sub(other.hi).expect("below zero"),
+            self.hi - other.lo,
+        )
     }
 }
 
@@ -168,16 +173,31 @@ impl Four {
         Self(order.map(|i| self.0[i]))
     }
     fn pick(self, other: Self, from_other: [bool; 4]) -> Self {
-        Self(core::array::from_fn(|i| if from_other[i] { other.0[i] } else { self.0[i] }))
+        Self(core::array::from_fn(|i| {
+            if from_other[i] {
+                other.0[i]
+            } else {
+                self.0[i]
+            }
+        }))
     }
     /// A shift to the left by `bits` in each lane, in which the bits above 64 are
     /// lost, as with the instructions: if that can happen, any value can come out.
     fn up(self, bits: u32) -> Self {
-        self.map(|a| if a.hi.leading_zeros() >= bits { a << bits } else { R::upto(u64::MAX) })
+        self.map(|a| {
+            if a.hi.leading_zeros() >= bits {
+                a << bits
+            } else {
+                R::upto(u64::MAX)
+            }
+        })
     }
     /// The lowest `bits` bits of the product, all of it if it is shorter.
     fn product(a: R, b: R, bits: u32) -> R {
-        assert!(a.hi >> bits == 0 && b.hi >> bits == 0, "a factor is too long: {a:?} {b:?}");
+        assert!(
+            a.hi >> bits == 0 && b.hi >> bits == 0,
+            "a factor is too long: {a:?} {b:?}"
+        );
         a.wide(b).low_word()
     }
 }
@@ -281,7 +301,14 @@ mod lanes_of_ranges {
             // No more bits than the longer of the two.
             self.zip(other, |a, b| {
                 let longer = a.hi.max(b.hi);
-                R::new(a.lo.max(b.lo), if longer == 0 { 0 } else { u64::MAX >> longer.leading_zeros() })
+                R::new(
+                    a.lo.max(b.lo),
+                    if longer == 0 {
+                        0
+                    } else {
+                        u64::MAX >> longer.leading_zeros()
+                    },
+                )
             })
         }
         fn up<const BITS: i32>(self) -> Self {
@@ -293,7 +320,11 @@ mod lanes_of_ranges {
         fn plus_low(self, a: Self, b: Self) -> Self {
             let low = a.zip(b, |a, b| {
                 let p = Four::product(a, b, 52);
-                if p.hi >> 52 == 0 { p } else { R::upto((1 << 52) - 1) }
+                if p.hi >> 52 == 0 {
+                    p
+                } else {
+                    R::upto((1 << 52) - 1)
+                }
             });
             Words::add(self, low)
         }

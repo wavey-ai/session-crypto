@@ -25,10 +25,12 @@
 const MASK: u64 = (1 << 51) - 1;
 
 /// The largest limb of an [`Fe`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TIGHT: u64 = (1 << 51) + (1 << 13);
 
 /// The largest limb of a [`Loose`]: [`TIGHT`] plus a limb of 2·p. Times 19·2^7 it
 /// still fits into 64 bits, as [`Loose::mul`] needs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const LOOSE: u64 = 3 * (1 << 51) + (1 << 13);
 
 /// 2·p, in limbs that are all at least [`TIGHT`].

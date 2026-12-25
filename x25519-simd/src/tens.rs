@@ -21,10 +21,12 @@ const M26: u64 = (1 << 26) - 1;
 const M25: u64 = (1 << 25) - 1;
 
 /// The largest limbs of [`TightTens`], even and odd.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TIGHT: [u64; 2] = [(1 << 26) + (1 << 13), (1 << 25) + (1 << 13)];
 
 /// The largest limbs of [`LooseTens`]: 38 times an odd one and 19 times an even one
 /// must fit into 32 bits.
+#[cfg_attr(not(test), allow(dead_code))]
 const LOOSE: [u64; 2] = [(3 << 26) + (1 << 13), (3 << 25) + (1 << 13)];
 
 /// 2·p, in limbs that are all larger than those of [`TightTens`].
@@ -142,25 +144,127 @@ impl<L: Lanes> Four for Tens<L> {
 
     #[inline(always)]
     fn mul(self, a: LooseTens<L>, b: LooseTens<L>) -> TightTens<L> {
-        let ([f0, f1, f2, f3, f4, f5, f6, f7, f8, f9], [g0, g1, g2, g3, g4, g5, g6, g7, g8, g9]) = (a.0, b.0);
+        let ([f0, f1, f2, f3, f4, f5, f6, f7, f8, f9], [g0, g1, g2, g3, g4, g5, g6, g7, g8, g9]) =
+            (a.0, b.0);
         // Limbs i and j, both odd, count 2^(25.5·i + 0.5)·2^(25.5·j + 0.5): twice as much
         // as limb i + j.
-        let (f1_2, f3_2, f5_2, f7_2, f9_2) = (f1.add(f1), f3.add(f3), f5.add(f5), f7.add(f7), f9.add(f9));
+        let (f1_2, f3_2, f5_2, f7_2, f9_2) =
+            (f1.add(f1), f3.add(f3), f5.add(f5), f7.add(f7), f9.add(f9));
         // 2^255 = 19: what belongs above limb 9 is added at the bottom, 19 times.
         let k = L::all(self.0, 19);
         let (g1_19, g2_19, g3_19) = (g1.scaled(k), g2.scaled(k), g3.scaled(k));
         let (g4_19, g5_19, g6_19) = (g4.scaled(k), g5.scaled(k), g6.scaled(k));
         let (g7_19, g8_19, g9_19) = (g7.scaled(k), g8.scaled(k), g9.scaled(k));
-        let h0 = f0.times(g0).plus(f1_2, g9_19).plus(f2, g8_19).plus(f3_2, g7_19).plus(f4, g6_19).plus(f5_2, g5_19).plus(f6, g4_19).plus(f7_2, g3_19).plus(f8, g2_19).plus(f9_2, g1_19);
-        let h1 = f0.times(g1).plus(f1, g0).plus(f2, g9_19).plus(f3, g8_19).plus(f4, g7_19).plus(f5, g6_19).plus(f6, g5_19).plus(f7, g4_19).plus(f8, g3_19).plus(f9, g2_19);
-        let h2 = f0.times(g2).plus(f1_2, g1).plus(f2, g0).plus(f3_2, g9_19).plus(f4, g8_19).plus(f5_2, g7_19).plus(f6, g6_19).plus(f7_2, g5_19).plus(f8, g4_19).plus(f9_2, g3_19);
-        let h3 = f0.times(g3).plus(f1, g2).plus(f2, g1).plus(f3, g0).plus(f4, g9_19).plus(f5, g8_19).plus(f6, g7_19).plus(f7, g6_19).plus(f8, g5_19).plus(f9, g4_19);
-        let h4 = f0.times(g4).plus(f1_2, g3).plus(f2, g2).plus(f3_2, g1).plus(f4, g0).plus(f5_2, g9_19).plus(f6, g8_19).plus(f7_2, g7_19).plus(f8, g6_19).plus(f9_2, g5_19);
-        let h5 = f0.times(g5).plus(f1, g4).plus(f2, g3).plus(f3, g2).plus(f4, g1).plus(f5, g0).plus(f6, g9_19).plus(f7, g8_19).plus(f8, g7_19).plus(f9, g6_19);
-        let h6 = f0.times(g6).plus(f1_2, g5).plus(f2, g4).plus(f3_2, g3).plus(f4, g2).plus(f5_2, g1).plus(f6, g0).plus(f7_2, g9_19).plus(f8, g8_19).plus(f9_2, g7_19);
-        let h7 = f0.times(g7).plus(f1, g6).plus(f2, g5).plus(f3, g4).plus(f4, g3).plus(f5, g2).plus(f6, g1).plus(f7, g0).plus(f8, g9_19).plus(f9, g8_19);
-        let h8 = f0.times(g8).plus(f1_2, g7).plus(f2, g6).plus(f3_2, g5).plus(f4, g4).plus(f5_2, g3).plus(f6, g2).plus(f7_2, g1).plus(f8, g0).plus(f9_2, g9_19);
-        let h9 = f0.times(g9).plus(f1, g8).plus(f2, g7).plus(f3, g6).plus(f4, g5).plus(f5, g4).plus(f6, g3).plus(f7, g2).plus(f8, g1).plus(f9, g0);
+        let h0 = f0
+            .times(g0)
+            .plus(f1_2, g9_19)
+            .plus(f2, g8_19)
+            .plus(f3_2, g7_19)
+            .plus(f4, g6_19)
+            .plus(f5_2, g5_19)
+            .plus(f6, g4_19)
+            .plus(f7_2, g3_19)
+            .plus(f8, g2_19)
+            .plus(f9_2, g1_19);
+        let h1 = f0
+            .times(g1)
+            .plus(f1, g0)
+            .plus(f2, g9_19)
+            .plus(f3, g8_19)
+            .plus(f4, g7_19)
+            .plus(f5, g6_19)
+            .plus(f6, g5_19)
+            .plus(f7, g4_19)
+            .plus(f8, g3_19)
+            .plus(f9, g2_19);
+        let h2 = f0
+            .times(g2)
+            .plus(f1_2, g1)
+            .plus(f2, g0)
+            .plus(f3_2, g9_19)
+            .plus(f4, g8_19)
+            .plus(f5_2, g7_19)
+            .plus(f6, g6_19)
+            .plus(f7_2, g5_19)
+            .plus(f8, g4_19)
+            .plus(f9_2, g3_19);
+        let h3 = f0
+            .times(g3)
+            .plus(f1, g2)
+            .plus(f2, g1)
+            .plus(f3, g0)
+            .plus(f4, g9_19)
+            .plus(f5, g8_19)
+            .plus(f6, g7_19)
+            .plus(f7, g6_19)
+            .plus(f8, g5_19)
+            .plus(f9, g4_19);
+        let h4 = f0
+            .times(g4)
+            .plus(f1_2, g3)
+            .plus(f2, g2)
+            .plus(f3_2, g1)
+            .plus(f4, g0)
+            .plus(f5_2, g9_19)
+            .plus(f6, g8_19)
+            .plus(f7_2, g7_19)
+            .plus(f8, g6_19)
+            .plus(f9_2, g5_19);
+        let h5 = f0
+            .times(g5)
+            .plus(f1, g4)
+            .plus(f2, g3)
+            .plus(f3, g2)
+            .plus(f4, g1)
+            .plus(f5, g0)
+            .plus(f6, g9_19)
+            .plus(f7, g8_19)
+            .plus(f8, g7_19)
+            .plus(f9, g6_19);
+        let h6 = f0
+            .times(g6)
+            .plus(f1_2, g5)
+            .plus(f2, g4)
+            .plus(f3_2, g3)
+            .plus(f4, g2)
+            .plus(f5_2, g1)
+            .plus(f6, g0)
+            .plus(f7_2, g9_19)
+            .plus(f8, g8_19)
+            .plus(f9_2, g7_19);
+        let h7 = f0
+            .times(g7)
+            .plus(f1, g6)
+            .plus(f2, g5)
+            .plus(f3, g4)
+            .plus(f4, g3)
+            .plus(f5, g2)
+            .plus(f6, g1)
+            .plus(f7, g0)
+            .plus(f8, g9_19)
+            .plus(f9, g8_19);
+        let h8 = f0
+            .times(g8)
+            .plus(f1_2, g7)
+            .plus(f2, g6)
+            .plus(f3_2, g5)
+            .plus(f4, g4)
+            .plus(f5_2, g3)
+            .plus(f6, g2)
+            .plus(f7_2, g1)
+            .plus(f8, g0)
+            .plus(f9_2, g9_19);
+        let h9 = f0
+            .times(g9)
+            .plus(f1, g8)
+            .plus(f2, g7)
+            .plus(f3, g6)
+            .plus(f4, g5)
+            .plus(f5, g4)
+            .plus(f6, g3)
+            .plus(f7, g2)
+            .plus(f8, g1)
+            .plus(f9, g0);
         self.carry([h0, h1, h2, h3, h4, h5, h6, h7, h8, h9])
     }
 
@@ -183,16 +287,71 @@ impl<L: Lanes> Four for Tens<L> {
         let (k19, k38) = (L::all(cpu, 19), L::all(cpu, 38));
         let (f5_38, f6_19, f7_38) = (f5.scaled(k38), f6.scaled(k19), f7.scaled(k38));
         let (f8_19, f9_38) = (f8.scaled(k19), f9.scaled(k38));
-        let h0 = l0.times(f0).plus(l1_2, f9_38).plus(l2_2, f8_19).plus(l3_2, f7_38).plus(l4_2, f6_19).plus(l5, f5_38);
-        let h1 = l0_2.times(f1).plus(l2, f9_38).plus(l3_2, f8_19).plus(l4, f7_38).plus(l5_2, f6_19);
-        let h2 = l0_2.times(f2).plus(l1_2, f1).plus(l3_2, f9_38).plus(l4_2, f8_19).plus(l5_2, f7_38).plus(l6, f6_19);
-        let h3 = l0_2.times(f3).plus(l1_2, f2).plus(l4, f9_38).plus(l5_2, f8_19).plus(l6, f7_38);
-        let h4 = l0_2.times(f4).plus(l1_2, f3_2).plus(l2, f2).plus(l5_2, f9_38).plus(l6_2, f8_19).plus(l7, f7_38);
-        let h5 = l0_2.times(f5).plus(l1_2, f4).plus(l2_2, f3).plus(l6, f9_38).plus(l7_2, f8_19);
-        let h6 = l0_2.times(f6).plus(l1_2, f5_2).plus(l2_2, f4).plus(l3_2, f3).plus(l7_2, f9_38).plus(l8, f8_19);
-        let h7 = l0_2.times(f7).plus(l1_2, f6).plus(l2_2, f5).plus(l3_2, f4).plus(l8, f9_38);
-        let h8 = l0_2.times(f8).plus(l1_2, f7_2).plus(l2_2, f6).plus(l3_2, f5_2).plus(l4, f4).plus(l9, f9_38);
-        let h9 = l0_2.times(f9).plus(l1_2, f8).plus(l2_2, f7).plus(l3_2, f6).plus(l4_2, f5);
+        let h0 = l0
+            .times(f0)
+            .plus(l1_2, f9_38)
+            .plus(l2_2, f8_19)
+            .plus(l3_2, f7_38)
+            .plus(l4_2, f6_19)
+            .plus(l5, f5_38);
+        let h1 = l0_2
+            .times(f1)
+            .plus(l2, f9_38)
+            .plus(l3_2, f8_19)
+            .plus(l4, f7_38)
+            .plus(l5_2, f6_19);
+        let h2 = l0_2
+            .times(f2)
+            .plus(l1_2, f1)
+            .plus(l3_2, f9_38)
+            .plus(l4_2, f8_19)
+            .plus(l5_2, f7_38)
+            .plus(l6, f6_19);
+        let h3 = l0_2
+            .times(f3)
+            .plus(l1_2, f2)
+            .plus(l4, f9_38)
+            .plus(l5_2, f8_19)
+            .plus(l6, f7_38);
+        let h4 = l0_2
+            .times(f4)
+            .plus(l1_2, f3_2)
+            .plus(l2, f2)
+            .plus(l5_2, f9_38)
+            .plus(l6_2, f8_19)
+            .plus(l7, f7_38);
+        let h5 = l0_2
+            .times(f5)
+            .plus(l1_2, f4)
+            .plus(l2_2, f3)
+            .plus(l6, f9_38)
+            .plus(l7_2, f8_19);
+        let h6 = l0_2
+            .times(f6)
+            .plus(l1_2, f5_2)
+            .plus(l2_2, f4)
+            .plus(l3_2, f3)
+            .plus(l7_2, f9_38)
+            .plus(l8, f8_19);
+        let h7 = l0_2
+            .times(f7)
+            .plus(l1_2, f6)
+            .plus(l2_2, f5)
+            .plus(l3_2, f4)
+            .plus(l8, f9_38);
+        let h8 = l0_2
+            .times(f8)
+            .plus(l1_2, f7_2)
+            .plus(l2_2, f6)
+            .plus(l3_2, f5_2)
+            .plus(l4, f4)
+            .plus(l9, f9_38);
+        let h9 = l0_2
+            .times(f9)
+            .plus(l1_2, f8)
+            .plus(l2_2, f7)
+            .plus(l3_2, f6)
+            .plus(l4_2, f5);
         let c = self.carry([h0, h1, h2, h3, h4, h5, h6, h7, h8, h9]);
         LooseTens(limbs!(I => c.0[I].add(b.0[I].odd().low_high(zero))))
     }

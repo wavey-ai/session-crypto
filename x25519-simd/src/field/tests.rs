@@ -80,7 +80,12 @@ fn limits_of_what_comes_from_elsewhere() {
 
 /// Limbs to try, from the bound of the type down.
 fn limbs(bound: u64, seed: &mut u64) -> Vec<[u64; 5]> {
-    let mut all = vec![[bound; 5], [0; 5], [bound, 0, bound, 0, bound], [0, bound, 0, bound, 0]];
+    let mut all = vec![
+        [bound; 5],
+        [0; 5],
+        [bound, 0, bound, 0, bound],
+        [0, bound, 0, bound, 0],
+    ];
     all.push([super::MASK; 5]);
     for _ in 0..200 {
         all.push(core::array::from_fn(|_| match reference::next(seed) % 4 {
@@ -116,7 +121,10 @@ fn results_at_the_limits() {
         assert_eq!(value(&x.add(&y).0), reference::add(&value(a), &value(b)));
         assert_eq!(value(&x.sub(&y).0), reference::sub(&value(a), &value(b)));
         let scaled = reference::mul(&value(e), &[121_665, 0, 0, 0]);
-        assert_eq!(value(&x.add_a24_times(&Loose(*e)).0), reference::add(&value(a), &scaled));
+        assert_eq!(
+            value(&x.add_a24_times(&Loose(*e)).0),
+            reference::add(&value(a), &scaled)
+        );
         // The canonical form.
         assert_eq!(x.to_words(), value(a));
     }
@@ -136,7 +144,13 @@ fn words() {
     // Every number from p - 51 to p + 8191 + 51 with the excess in limb 0, and from
     // 2^255 - 51 to 2^255 + 8191 + 51 with the excess in limb 4: where the canonical
     // form is p less, or not.
-    let p_limbs = [super::MASK - 18, super::MASK, super::MASK, super::MASK, super::MASK];
+    let p_limbs = [
+        super::MASK - 18,
+        super::MASK,
+        super::MASK,
+        super::MASK,
+        super::MASK,
+    ];
     for (limb, base) in [(0, p_limbs[0] - 32), (4, super::MASK - 32)] {
         for d in 0..=(TIGHT - base) {
             let mut fe = Fe(p_limbs);
@@ -171,7 +185,10 @@ fn invert() {
 fn ranges_are_sound() {
     let mut seed = 9;
     for _ in 0..10_000 {
-        let (a, b) = (reference::next(&mut seed) >> 12, reference::next(&mut seed) >> 12);
+        let (a, b) = (
+            reference::next(&mut seed) >> 12,
+            reference::next(&mut seed) >> 12,
+        );
         let (ra, rb) = (R::new(a / 2, a), R::new(b / 3, b));
         let (x, y) = (a / 2 + (a - a / 2) / 3, b / 3 + (b - b / 3) / 5);
         let sum = ra + rb;

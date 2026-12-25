@@ -131,7 +131,14 @@ pub(crate) fn of_limbs(limbs: &[u64], bits: &[u32]) -> [u64; 4] {
 /// Numbers to try: small, large, and near p, 2p and the powers of two, and some
 /// that look random, from `seed`.
 pub(crate) fn interesting(seed: u64) -> Vec<[u64; 4]> {
-    let mut all = vec![[0; 4], [1, 0, 0, 0], [2, 0, 0, 0], [19, 0, 0, 0], P, [u64::MAX; 4]];
+    let mut all = vec![
+        [0; 4],
+        [1, 0, 0, 0],
+        [2, 0, 0, 0],
+        [19, 0, 0, 0],
+        P,
+        [u64::MAX; 4],
+    ];
     let mut below = P;
     minus(&mut below, &[1, 0, 0, 0]);
     all.push(below);
