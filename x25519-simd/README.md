@@ -100,19 +100,25 @@ code and is not here.
   ladder; the signed digits.
 - **Constant time**: valgrind (`tools/memcheck.sh x25519-simd`) finds no branch and no
   address that depends on the secret in `public_key` and in the scalar and AVX2
-  ladders, and does find the counter-example. valgrind has no AVX-512, so the IFMA
+  ladders, and does find the counter-example; also in a build for x86-64-v3, where the
+  compiler may use AVX2 in the scalar code. valgrind has no AVX-512, so the IFMA
   ladder was read in the compiled code instead (release, x86-64, Zen 5 build): one
   branch, the loop over the bit positions; one load with an index, `k[i / 64]` with
   `i` the loop counter; the secret bit is taken with `bt` and `setb`; the rest is
   vector arithmetic, blends and shuffles. The same reading for the AVX2 ladder and
   the public key: their only `set`/`cmov` instructions make masks, not branches.
-  `tools/no_division.sh`: no division.
+  On AArch64 (the M4 build) the same reading: the only conditional branches are
+  loops and the choice of ladder, the only indexed loads read scalar bytes and digits
+  by their public positions, and `csetm` makes the masks of the look-up.
+  `tools/no_division.sh`: no division, on x86-64 and AArch64.
 - **Stack**: `tests/residue.rs` (release) finds nothing of the secret or of the
   shared secret on the stack after `public_key` and after each ladder, on Zen 3 and
   Zen 5; a counter-example is found. The work is wiped 8 KiB deep; on Zen 5, 4 KiB was
   enough and 2 KiB was not (the AVX2 ladder left 392 words).
 - `tools/check.sh x25519-simd` passed on Zen 3 and on Zen 5, with `cargo +1.92.0 check`
-  on Zen 5.
+  on Zen 5. The release tests and the stack test also passed on the Apple M4 (macOS),
+  where nothing of the secret was left either. Type-checked with warnings as errors
+  for i686, x86-64 gnu and musl Linux; no other standard libraries were at hand.
 
 ## What was not done
 
@@ -125,3 +131,11 @@ code and is not here.
   public key. A constant-time binary GCD (Bernstein and Yang, 2019) would be faster;
   it would need its own proof of the number of steps.
 - No vector code for the fixed base.
+- On AArch64, PSTATE.DIT is not set. Arm promises data-independent timing of
+  instructions only with it set, and on Apple's processors it also turns off the
+  prefetcher that reads memory values as addresses (the GoFetch attack, 2024). Setting
+  it takes an instruction, which the rules of this workspace allow only as an
+  intrinsic, and `core::arch` has none for it. This holds for every crate here, not
+  only this one.
+- The choice of AVX2 over the scalar ladder was measured on AMD only; on Intel it is
+  assumed.
