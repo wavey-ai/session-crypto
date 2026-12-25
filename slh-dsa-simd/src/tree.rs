@@ -75,20 +75,24 @@ fn root<E: Engine<L>, const L: usize>(
         count /= 2;
         address.chain_or_height += 1;
         address.step_or_index /= 2;
-        for first in (0..count).step_by(L) {
+        // Not with `step_by`, which divides.
+        let mut first = 0;
+        while first < count {
             for lane in 0..L {
                 let mut address = address;
                 address.step_or_index += (first + lane) as u32;
                 message.set_address(lane, &address);
             }
             // In the lanes that are too many it does not matter what is hashed.
-            let child = |lane, which| nodes[(2 * (first + lane) + which) & (nodes.len() - 1)];
+            let child =
+                |lane: usize, which| nodes[(2 * (first + lane) + which) & (nodes.len() - 1)];
             message.set_node(0, &side_by_side(|lane| child(lane, 0)));
             message.set_node(1, &side_by_side(|lane| child(lane, 1)));
             let parents = message.hash(signer.engine, signer.seed);
             for (l, node) in nodes[first..count].iter_mut().take(L).enumerate() {
                 *node = lane(&parents, l);
             }
+            first += L;
         }
     }
     nodes[0]

@@ -94,10 +94,12 @@ fn fors_public_key<E: Engine<L>, const L: usize>(
         step_or_index: 0,
     };
     let mut roots = Message::<1, 64>::new(FORS_TREES);
-    for first in (0..FORS_TREES).step_by(L) {
+    // Not with `step_by`, which divides.
+    let mut first = 0;
+    while first < FORS_TREES {
         // In the lanes that are too many it does not matter what is hashed.
-        let of = |lane| (first + lane) % FORS_TREES;
-        let index = |lane| ((of(lane) as u32) << FORS_HEIGHT) + which[of(lane)];
+        let of = |lane: usize| (first + lane).min(FORS_TREES - 1);
+        let index = |lane: usize| ((of(lane) as u32) << FORS_HEIGHT) + which[of(lane)];
 
         let mut message = Message::<L, 16>::new(1);
         for lane in 0..L {
@@ -130,6 +132,7 @@ fn fors_public_key<E: Engine<L>, const L: usize>(
         for l in 0..L.min(FORS_TREES - first) {
             roots.set_node(first + l, &side_by_side(|_| lane(&on_the_way, l)));
         }
+        first += L;
     }
     address.kind = Kind::ForsRoots;
     address.chain_or_height = 0;
