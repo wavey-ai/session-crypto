@@ -6,29 +6,34 @@ use secret_bytes::with_clean_stack;
 
 /// Absorbs `N` messages, each `first` and then its own of `last`, with the
 /// padding, and leaves the states before the permutation that gives output.
+/// `zero` says that the states are all zeroes already.
 #[inline]
 fn absorb<const RATE: usize, const N: usize>(
     state: &mut State<N>,
+    zero: bool,
     first: [&[u8]; N],
     last: [&[u8]; N],
     domain: u8,
 ) {
     if first[0].len() + last[0].len() < RATE {
-        absorb_blocks::<RATE, N>(state, first, last, domain);
+        absorb_blocks::<RATE, N>(state, zero, first, last, domain);
     } else {
-        with_clean_stack::<STACK, _>(|| absorb_blocks::<RATE, N>(state, first, last, domain));
+        with_clean_stack::<STACK, _>(|| absorb_blocks::<RATE, N>(state, zero, first, last, domain));
     }
 }
 
 #[inline]
 fn absorb_blocks<const RATE: usize, const N: usize>(
     state: &mut State<N>,
+    zero: bool,
     first: [&[u8]; N],
     last: [&[u8]; N],
     domain: u8,
 ) {
     let (first_len, last_len) = (first[0].len(), last[0].len());
-    state.clear();
+    if !zero {
+        state.clear();
+    }
     let mut used = 0;
     for (parts, len) in [(first, first_len), (last, last_len)] {
         let mut done = 0;
@@ -62,7 +67,8 @@ fn absorb_blocks<const RATE: usize, const N: usize>(
 pub struct XofBatch<const RATE: usize, const N: usize> {
     state: State<N>,
     /// Bytes of the current block that have been read; the rate if there is no
-    /// block yet.
+    /// block yet, and `usize::MAX` if the streams have not been started, and the
+    /// states are all zeroes.
     used: usize,
 }
 
@@ -91,7 +97,8 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
     #[inline]
     pub fn start<const L: usize>(&mut self, inputs: [&[u8; L]; N]) {
         let inputs = inputs.map(|i| &i[..]);
-        absorb::<RATE, N>(&mut self.state, inputs, [&[]; N], SHAKE);
+        let zero = self.used == usize::MAX;
+        absorb::<RATE, N>(&mut self.state, zero, inputs, [&[]; N], SHAKE);
         self.used = RATE;
     }
 
@@ -104,7 +111,8 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
         last: &[[u8; T]; N],
     ) {
         let last = last.each_ref().map(|l| &l[..]);
-        absorb::<RATE, N>(&mut self.state, [seed; N], last, SHAKE);
+        let zero = self.used == usize::MAX;
+        absorb::<RATE, N>(&mut self.state, zero, [seed; N], last, SHAKE);
         self.used = RATE;
     }
 
@@ -178,7 +186,7 @@ fn hash<const RATE: usize, const N: usize, const L: usize, const LEN: usize>(
     let mut state = State::<N>::new();
     let inputs = inputs.map(|i| &i[..]);
     with_clean_stack::<STACK, _>(|| {
-        absorb_blocks::<RATE, N>(&mut state, inputs, [&[]; N], SHA3);
+        absorb_blocks::<RATE, N>(&mut state, true, inputs, [&[]; N], SHA3);
         state.permute_here();
     });
     for (j, out) in out.iter_mut().enumerate() {
