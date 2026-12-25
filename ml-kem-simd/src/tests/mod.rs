@@ -3,6 +3,14 @@
 mod arithmetic;
 #[path = "../../tests/files/mod.rs"]
 mod files;
+#[cfg(secret_bytes_memcheck)]
+mod memcheck;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(miri)
+))]
+mod residue;
 mod vectors;
 
 use crate::simd::Backend;
@@ -51,7 +59,7 @@ impl Numbers {
 
     /// From 0 to `n - 1`, evenly enough.
     fn below(&mut self, n: i32) -> i32 {
-        ((self.next() >> 32) * n as u64 >> 32) as i32
+        (((self.next() >> 32) * n as u64) >> 32) as i32
     }
 
     fn bytes<const LEN: usize>(&mut self) -> [u8; LEN] {

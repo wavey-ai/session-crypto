@@ -8,12 +8,12 @@ use keccak_simd::{sha3_512, Shake128};
 use secret_bytes::Secret;
 use test_support::{data, hex};
 
-struct With<B>(B);
+pub(super) struct With<B>(pub B);
 
-struct Key {
-    ek: EncapsulationKey,
+pub(super) struct Key {
+    pub ek: EncapsulationKey,
     public: Public,
-    private: Secret<Private>,
+    pub private: Secret<Private>,
 }
 
 impl<B: Backend> With<B> {
@@ -27,7 +27,7 @@ impl<B: Backend> With<B> {
         key
     }
 
-    fn from_seed(&self, seed: &[u8; 64]) -> Key {
+    pub(super) fn key_from_seed(&self, seed: &[u8; 64]) -> Key {
         self.key(|k, room| {
             kem::generate(self.0, seed, &mut k.ek, &mut k.public, &mut k.private, room);
         })
@@ -35,13 +35,13 @@ impl<B: Backend> With<B> {
 
     /// As in the draft of the standard for which the files of CCTV were made: without
     /// the `k` in `G(d || k)`. Nothing else is different.
-    fn from_seed_of_draft(&self, d: &[u8], z: &[u8]) -> Key {
+    fn key_of_draft(&self, d: &[u8], z: &[u8]) -> Key {
         let mut derived = [0; 64];
         sha3_512(&[d], &mut derived);
-        self.from_derived(&derived, z)
+        self.key_from_derived(&derived, z)
     }
 
-    fn from_derived(&self, derived: &[u8; 64], z: &[u8]) -> Key {
+    fn key_from_derived(&self, derived: &[u8; 64], z: &[u8]) -> Key {
         self.key(|k, room| {
             room.set_derived(derived);
             k.private.set_z(z.try_into().unwrap());
@@ -55,13 +55,13 @@ impl<B: Backend> With<B> {
         dk
     }
 
-    fn encapsulate_to(&self, public: &Public, m: &[u8; 32]) -> (Ciphertext, [u8; 32]) {
+    pub(super) fn encapsulate_to(&self, public: &Public, m: &[u8; 32]) -> (Ciphertext, [u8; 32]) {
         let (mut c, mut k) = ([0; 1088], [0; 32]);
         kem::encapsulate(self.0, public, m, &mut c, &mut k, &mut Secret::zeroed());
         (c, k)
     }
 
-    fn decapsulate_with(&self, k: &Key, c: &Ciphertext) -> [u8; 32] {
+    pub(super) fn decapsulate_with(&self, k: &Key, c: &Ciphertext) -> [u8; 32] {
         let mut out = [0; 32];
         let mut room = Secret::zeroed();
         kem::decapsulate(self.0, &k.public, &k.private, c, &mut out, &mut room);
@@ -71,7 +71,7 @@ impl<B: Backend> With<B> {
 
 impl<B: Backend> Kem for With<B> {
     fn generate(&self, seed: &[u8; 64]) -> (EncapsulationKey, DecapsulationKey) {
-        let key = self.from_seed(seed);
+        let key = self.key_from_seed(seed);
         (key.ek, self.write(&key))
     }
     fn encapsulate(&self, ek: &EncapsulationKey, m: &[u8; 32]) -> Option<(Ciphertext, [u8; 32])> {
@@ -90,7 +90,7 @@ impl<B: Backend> Kem for With<B> {
         })
     }
     fn decapsulate_with_seed(&self, seed: &[u8; 64], c: &Ciphertext) -> [u8; 32] {
-        self.decapsulate_with(&self.from_seed(seed), c)
+        self.decapsulate_with(&self.key_from_seed(seed), c)
     }
 }
 
@@ -114,7 +114,7 @@ impl ForEach for Cctv {
         let b = With(b);
         // A matrix for which the third block of SHAKE128 is not enough by far.
         let r = files::cctv(data!("cctv-unluckysample.txt"));
-        let key = b.from_seed_of_draft(&r.hex("d"), &r.hex("z"));
+        let key = b.key_of_draft(&r.hex("d"), &r.hex("z"));
         assert_eq!(
             (key.ek, b.write(&key)),
             (r.hex_array("ek"), r.hex_array("dk"))
@@ -129,7 +129,7 @@ impl ForEach for Cctv {
         assert_eq!(answer, Some(r.hex_array("K")));
 
         let r = files::cctv(data!("cctv-intermediate.txt"));
-        let key = b.from_seed_of_draft(&r.hex("d"), &r.hex("z"));
+        let key = b.key_of_draft(&r.hex("d"), &r.hex("z"));
         assert_eq!(
             (key.ek, b.write(&key)),
             (r.hex_array("ek"), r.hex_array("dk"))
@@ -156,9 +156,9 @@ fn accumulated<B: Backend>(b: B, n: usize, draft: bool) -> String {
         inputs.squeeze(&mut m);
         inputs.squeeze(&mut c);
         let key = if draft {
-            b.from_seed_of_draft(&seed[..32], &seed[32..])
+            b.key_of_draft(&seed[..32], &seed[32..])
         } else {
-            b.from_seed(&seed)
+            b.key_from_seed(&seed)
         };
         answers.absorb(&key.ek);
         if draft {
@@ -235,7 +235,7 @@ impl ForEach for Rejection {
         let b = With(b);
         for round in 0..20 {
             let seed = numbers.bytes();
-            let key = b.from_seed(&seed);
+            let key = b.key_from_seed(&seed);
             let (c, k) = b.encapsulate_to(&key.public, &numbers.bytes());
             assert_eq!(b.decapsulate_with(&key, &c), k);
             for bit in (round..8 * 1088).step_by(97) {

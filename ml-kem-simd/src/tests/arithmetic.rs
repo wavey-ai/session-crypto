@@ -97,8 +97,8 @@ fn products_with_constants() {
     assert_eq!(constant(Factor::SCALED) * 128 % Q, 65536 % Q);
     assert_eq!(constant(Factor::SCALED) * constant(Factor::UNSCALED) % Q, 1);
     let zetas = Zetas::new(8);
-    for i in 0..128 {
-        assert_eq!(constant(zetas.forward[i]), power(17, reversed(i)));
+    for (i, zeta) in zetas.forward[..128].iter().enumerate() {
+        assert_eq!(constant(*zeta), power(17, reversed(i)));
     }
     for_each_backend(&Factors);
 }
