@@ -49,6 +49,14 @@ there; the vector kernels do not, because with `vpternlogq` the parity is two
 instructions a column anyway. This is an old idea in Keccak software; it was
 written here from the definition of theta, and no paper is at hand for it.
 
+A kernel for five states on AVX2, four in vectors and one in general registers
+in the same stream of instructions (the idea of Becker and Kannwischer, "Hybrid
+scalar/vector implementations of Keccak and SPHINCS+ on AArch64", TCHES 2022),
+was no faster on Zen 3 than four and then one (about 1,370 ns against 760 and
+400 to 600, indicative): its loop had 822 instructions, 267 of them to or from
+the stack, as 16 vector and 16 general registers do not hold both. It was taken
+out.
+
 Absorbing and squeezing stay lane by lane, but whole words are copied as words.
 A version that transposed 8 by 8 or 4 by 4 words in vector registers and stored
 whole vectors was slower on both machines (stores across cache lines into the
