@@ -58,8 +58,9 @@ extern "C" fn open(number: c_int) {
 /// it left in the registers and those numbers differ in, along with what it left on the
 /// stack where the registers were not written over it.
 ///
-/// What is different also without the call is left out: on macOS the kernel puts a random
-/// number of 32 bits next to the registers.
+/// On macOS one word is left out: the kernel puts a random number of 32 bits next to the
+/// registers. Where that is, is found out without the call; if more than that one number
+/// differs then, this panics, as it would hide what the call leaves there.
 ///
 /// The rules for `call` are those of [`left_behind`].
 pub fn left_in_registers<S: Copy>(secrets: [S; 2], mut call: impl FnMut(&S)) -> Vec<Left> {
@@ -76,7 +77,8 @@ pub fn left_in_registers<S: Copy>(secrets: [S; 2], mut call: impl FnMut(&S)) -> 
         // SAFETY: the handler makes one system call.
         unsafe { signal(number, open as *const () as usize) };
     }
-    let calling = Cell::new(false);
+    let random_number = cfg!(target_os = "macos");
+    let calling = Cell::new(!random_number);
     let mut look = |s: &S| {
         CLOSED.store(true, Ordering::Relaxed);
         protect(page as usize, PROT_NONE);
@@ -90,9 +92,17 @@ pub fn left_in_registers<S: Copy>(secrets: [S; 2], mut call: impl FnMut(&S)) -> 
         // returned.
         unsafe { at.read_volatile() };
     };
-    // The same function both times, so that everything has the same place on the stack.
-    let without = left_behind(secrets, &mut look);
-    calling.set(true);
+    let mut without = Vec::new();
+    if random_number {
+        // The same function both times, so that everything has the same place on the stack.
+        without = left_behind(secrets, &mut look);
+        let one = without.iter().all(|w| {
+            let [a, b] = &w.bytes;
+            w.depth == without[0].depth && (a[..4] == b[..4] || a[4..] == b[4..])
+        });
+        assert!(one, "more than a random number differs without the call");
+        calling.set(true);
+    }
     let mut left = left_behind(secrets, &mut look);
     left.retain(|l| without.iter().all(|w| w.depth != l.depth));
     for number in [SIGSEGV, SIGBUS] {
