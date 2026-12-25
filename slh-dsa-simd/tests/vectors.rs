@@ -3,7 +3,7 @@
 
 use slh_dsa_simd::internal::{self, Kernel};
 use slh_dsa_simd::{PublicKey, SigningKey, SECRET_KEY_LEN, SIGNATURE_LEN};
-use test_support::{data, rsp, Json};
+use test_support::{data, hex, rsp, Json};
 
 /// Does something for each item, on eight threads: a hundred signatures for each
 /// engine take a while.
@@ -201,6 +201,21 @@ fn cavp_sha256_messages() {
             }
         }
     }
+}
+
+/// 512 MiB and a byte, all zero: how many bits that is needs more than 32 of them,
+/// which no vector of NIST does. The hash is what both `sha256sum` (GNU coreutils) and
+/// OpenSSL 4.1 say. One engine only: they have no part in the length.
+#[test]
+fn sha256_of_a_very_long_message() {
+    let mebibyte = vec![0; 1 << 20];
+    let mut message = vec![&mebibyte[..]; 512];
+    message.push(&[0]);
+    let hash = internal::sha256(Kernel::for_verifying(), &message);
+    assert_eq!(
+        hex(&hash),
+        "7c40fe5ce847740d0f0d0cdde3949d6585804cdec3ae61a15b923165699c8137"
+    );
 }
 
 /// Of the "Secure Hash Algorithm Validation System", section 6.4: a hundred

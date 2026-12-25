@@ -31,6 +31,18 @@
 //!   Trees", 2018). If that is to be feared: sign twice with
 //!   [`SigningKey::sign_deterministic`], and give nothing away unless both are the
 //!   same.
+//! * Making a key and signing take less than 64 kB of the stack, and leave nothing
+//!   secret there, **if this crate is optimised**. Without optimisation they take up to
+//!   1.3 MB, most of which is not wiped. The `dev` profile of a workspace does not
+//!   optimise, and what the workspace of this crate says about that does not count in
+//!   another one, which needs this:
+//!
+//!   ```toml
+//!   [profile.dev.package.slh-dsa-simd]
+//!   opt-level = 3
+//!   [profile.dev.package.secret-bytes]
+//!   opt-level = 3
+//!   ```
 
 #![deny(unsafe_code)]
 
@@ -124,10 +136,14 @@ impl SigningKey {
     /// The key that [`SigningKey::write_to`] has written: `SK.seed`, `SK.prf`,
     /// `PK.seed` and `PK.root`.
     ///
+    /// **A change in `SK.prf`, bytes 16 to 31, is not found**: nothing public depends on
+    /// it, and what the key signs is valid all the same. Whoever stores a key and
+    /// wants to know that all of it is as it was has to keep a checksum too.
+    ///
     /// # Errors
     ///
-    /// If `PK.root` is not that of the rest. To find out takes as long as to make a
-    /// key.
+    /// If `PK.root` is not that of `SK.seed` and `PK.seed`. To find out takes as long
+    /// as to make a key.
     pub fn from_bytes(bytes: &[u8; SECRET_KEY_LEN]) -> Result<Self, InvalidKey> {
         let mut key = Self(Box::new(Secret::zeroed()));
         key.0.copy_from_slice(bytes);
@@ -223,9 +239,12 @@ impl SigningKey {
             signature,
         );
         // Nothing that this sees is secret. The stack is wiped so that a test can
-        // expect nothing at all to be left.
-        let good = with_clean_stack::<{ internal::STACK }, _>(|| {
-            self.public_key().verify(message, context, signature)
+        // expect nothing at all to be left. For that the answer is written to one
+        // byte: with one that is returned comes the rest of a register, which is what
+        // was there before, and which the caller may put on its own stack.
+        let mut good = false;
+        with_clean_stack::<{ internal::STACK }, _>(|| {
+            good = self.public_key().verify(message, context, signature);
         });
         if !good {
             wipe(signature);
@@ -287,7 +306,7 @@ impl std::error::Error for SignError {
     }
 }
 
-/// The parts of a secret key do not belong together.
+/// The seeds of a secret key do not belong to its public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidKey;
 

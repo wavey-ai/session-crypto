@@ -16,7 +16,9 @@ use crate::{verify, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SIGNATURE_LEN};
 use secret_bytes::{memcheck, with_clean_stack};
 
 /// More of the stack than anything here needs, which is 26 kB with sixteen lanes:
-/// `tests/residue.rs` says if it is not.
+/// `tests/residue.rs` says if it is not. That is in optimised builds. In others it is
+/// far from enough, but so much more is needed there, 1.3 MB, that wiping it would be
+/// too much for many a thread. See the limits in the documentation of the crate.
 pub(crate) const STACK: usize = 40 * 1024;
 
 /// Writes `PK.root` for the first 48 bytes of a secret key: `SK.seed`, `SK.prf` and

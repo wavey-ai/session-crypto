@@ -8,7 +8,16 @@
 
 use slh_dsa_simd::internal::{self, Kernel};
 use slh_dsa_simd::{SigningKey, SECRET_KEY_LEN, SIGNATURE_LEN};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use test_support::residue::{assert_none, left_behind};
+
+/// One test at a time. A key is on the heap, its address on the stack, and the C
+/// library has several heaps, one of which it gives to each new thread: with others
+/// about, not always the same to the two calls that are compared.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 const SEEDS: [[u8; 32]; 2] = [[0x5A; 32], [0xC3; 32]];
 
@@ -22,6 +31,33 @@ fn keys() -> [[u8; SECRET_KEY_LEN]; 2] {
     })
 }
 
+/// As the documentation says: 64 kB are enough. A thread that needs more is killed,
+/// and this program with it, as it is without optimisation.
+#[test]
+fn a_small_stack() {
+    let _alone = alone();
+    let [mut key, _] = keys();
+    for kernel in Kernel::all() {
+        let small = std::thread::Builder::new().stack_size(64 * 1024);
+        let thread = small.spawn(move || {
+            let mut signature = Box::new([0; SIGNATURE_LEN]);
+            let (seeds, root) = key.split_first_chunk_mut().unwrap();
+            internal::public_root(kernel, seeds, root.try_into().unwrap());
+            internal::sign(kernel, &key, &[b"message"], &[1; 16], &mut signature);
+            internal::verify(kernel, key.last_chunk().unwrap(), &[b"message"], &signature)
+        });
+        assert!(thread.unwrap().join().unwrap(), "{kernel:?}");
+    }
+    let small = std::thread::Builder::new().stack_size(64 * 1024);
+    let thread = small.spawn(|| {
+        let mut signature = Box::new([0; SIGNATURE_LEN]);
+        let key = SigningKey::generate().unwrap();
+        key.sign(b"message", b"context", &mut signature).unwrap();
+        key.public_key().verify(b"message", b"context", &*signature)
+    });
+    assert!(thread.unwrap().join().unwrap());
+}
+
 fn check<S: Copy>(what: &str, secrets: [S; 2], call: impl FnMut(&S)) {
     let left = left_behind(secrets, call);
     println!("{what}: {} words", left.len());
@@ -32,6 +68,7 @@ fn check<S: Copy>(what: &str, secrets: [S; 2], call: impl FnMut(&S)) {
 
 #[test]
 fn every_engine() {
+    let _alone = alone();
     let keys = keys();
     let mut signature = Box::new([0; SIGNATURE_LEN]);
     let mut root = [0; 16];
@@ -50,6 +87,7 @@ fn every_engine() {
 
 #[test]
 fn for_everybody() {
+    let _alone = alone();
     let mut signature = Box::new([0; SIGNATURE_LEN]);
     let mut stored = [0; SECRET_KEY_LEN];
     check("from_seeds and write_to", SEEDS, |s| {

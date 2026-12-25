@@ -16,6 +16,9 @@
 | `acvp-sigVer.json` | `SLH-DSA-sigVer-FIPS205` | 42 of 504 | `fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0` |
 | `acvp-sigVer-tr1.json` | `SLH-DSA-sigVer-FIPS205-tr1` | 42 of 756 | `b966888070594b425041e85884ecf27f93281944abb3d9dcf6663a7168791be5` |
 
+In the folder of `acvp-keyGen-tr1.json` the file is called `InternalProjection.json`,
+with a capital I.
+
 Nothing of this parameter set was left out. Changed on 25 December 2026: in the groups
 for HashSLH-DSA, `add_digests.py` has added the members `oid` and `digest`, which NIST's
 files do not have, so that the tests need no other hash functions.
