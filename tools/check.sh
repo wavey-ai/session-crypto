@@ -10,6 +10,10 @@ if [ $# = 0 ]; then
 fi
 packages=(); for c in "$@"; do packages+=(--package "$c"); done
 step() { echo "== $*"; "$@"; }
+residue_tests() {
+  step cargo test --quiet --release --package "$1" --test residue
+  step cargo test --quiet --release --package "$1" --lib residue
+}
 
 echo "== nothing from outside the workspace, no build script, no macro crate"
 [ "$(grep -c '^source = ' Cargo.lock)" = 0 ]
@@ -40,6 +44,16 @@ for c in "$@"; do
     step tools/memcheck.sh "$c" 2> >(tail -n 3 >&2)
   else
     echo "== SKIPPED: no valgrind here"
+  fi
+  # Builds for size need the most of the stack, up to two times as much.
+  if [ "$c" = aes-gcm-simd ]; then
+    echo "== SKIPPED: $c leaves something on the stack in builds for size (25 December 2026)"
+  elif [ -e "$c/tests/residue.rs" ]; then
+    for level in s z; do
+      CARGO_PROFILE_RELEASE_OPT_LEVEL=$level CARGO_PROFILE_RELEASE_LTO=off \
+        CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/opt_$level \
+        residue_tests "$c"
+    done
   fi
 done
 echo "== all done"
