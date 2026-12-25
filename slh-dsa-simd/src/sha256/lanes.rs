@@ -20,7 +20,8 @@ pub trait Words<const L: usize>: Copy {
     /// `n` is a constant everywhere.
     fn right(self, n: u32) -> Self;
 
-    /// The same, and the compiler must not change the order of additions across it.
+    /// The same, and the compiler must not move additions from before it to after it.
+    /// With AVX-512 the order decides over a tenth of the time.
     #[inline(always)]
     fn so_far(self) -> Self {
         self

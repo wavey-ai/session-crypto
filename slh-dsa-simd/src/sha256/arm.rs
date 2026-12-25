@@ -11,7 +11,10 @@ pub struct ArmSha2(());
 
 impl ArmSha2 {
     pub fn detect() -> Option<Self> {
-        (std::arch::is_aarch64_feature_detected!("neon")
+        // The order of the bytes in a register matters where a value is moved by 16
+        // bits.
+        (cfg!(target_endian = "little")
+            && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("sha2"))
         .then_some(Self(()))
     }

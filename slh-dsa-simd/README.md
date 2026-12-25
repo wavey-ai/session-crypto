@@ -86,6 +86,7 @@ instructions that are not there.
   has made and hands out nothing that is wrong. But if one of the lower trees comes out
   wrong, the signature is valid all the same, and together with a right one from the
   same place it helps to forge others: Castelnovi, Martinelli, Prest, "Grafting Trees: A
-  Fault Attack Against the SPHINCS Framework", 2018. Nothing here prevents that.
+  Fault Attack Against the SPHINCS Framework", 2018. Nothing here prevents that. What
+  helps is to sign twice with `sign_deterministic` and to compare.
 * Power and electromagnetic radiation are not considered.
 * What was in registers is not wiped.

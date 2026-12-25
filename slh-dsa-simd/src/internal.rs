@@ -8,15 +8,16 @@
 
 pub use crate::sha256::Kernel;
 
-use crate::hash::{bytes, h_msg, prf_msg, Seed};
+use crate::hash::{bytes, h_msg, node, prf_msg, Seed};
 use crate::sha256::{with_engine, Engine, Sha256};
 use crate::signature::{split_mut, LAYERS};
-use crate::tree::{fors_sign, secret, xmss, Signer, HEIGHT};
+use crate::tree::{fors_sign, xmss, Signer, HEIGHT};
 use crate::{verify, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SIGNATURE_LEN};
 use secret_bytes::{memcheck, with_clean_stack};
 
-/// More of the stack than anything here needs: `tests/residue.rs` says if it is not.
-pub(crate) const STACK: usize = 64 * 1024;
+/// More of the stack than anything here needs, which is 26 kB with sixteen lanes:
+/// `tests/residue.rs` says if it is not.
+pub(crate) const STACK: usize = 40 * 1024;
 
 /// Writes `PK.root` for the first 48 bytes of a secret key: `SK.seed`, `SK.prf` and
 /// `PK.seed`.
@@ -28,7 +29,7 @@ pub fn public_root(kernel: Kernel, seeds: &[u8; 48], root: &mut [u8; 16]) {
         let signer = Signer {
             engine,
             seed: &Seed::new(engine, pk_seed),
-            secret: &secret(sk_seed),
+            secret: &node(sk_seed),
         };
         *root = bytes(xmss(signer, LAYERS as u8 - 1, 0, None));
     }
@@ -58,7 +59,7 @@ pub fn sign(
         let signer = Signer {
             engine,
             seed: &Seed::new(engine, pk_seed),
-            secret: &secret(sk_seed),
+            secret: &node(sk_seed),
         };
         let (r, fors, layers) = split_mut(signature);
         *r = prf_msg(engine, sk_prf, randomness, message);

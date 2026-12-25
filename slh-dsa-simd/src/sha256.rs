@@ -1,12 +1,13 @@
 //! SHA-256 (FIPS 180-4): several at once, and one after the other.
 //!
 //! All that is particular to a processor is behind [`Engine`]. There are two kinds
-//! of them: [`lanes`] has one word of each message in a register, and as many
-//! messages as the register has words; [`native`] has the processor's own
+//! of them: `lanes` has one word of each message in a register, and as many
+//! messages as the register has words; `native` has the processor's own
 //! instructions for SHA-256, and does two messages at once because one of them does
 //! not keep the execution units busy.
 
 mod lanes;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod native;
 
 #[cfg(target_arch = "aarch64")]
@@ -49,6 +50,17 @@ pub struct Chains<const L: usize> {
     pub step: Lanes<L, 1>,
     /// Where the chains are.
     pub value: Lanes<L, 4>,
+}
+
+impl<const L: usize> Chains<L> {
+    /// All zeroes, to be filled in.
+    pub const fn new() -> Self {
+        Self {
+            address: Lanes([[0; L]; 5]),
+            step: Lanes([[0; L]; 1]),
+            value: Lanes([[0; L]; 4]),
+        }
+    }
 }
 
 /// How many bits F hashes: the block with `PK.seed`, the address, one node.
@@ -196,12 +208,12 @@ impl Sha256 {
                 return;
             };
             room.copy_from_slice(first);
-            engine.compress_one(&mut self.state, &words(&self.block));
+            engine.compress_one(&mut self.state, &from_big_endian(&self.block));
             bytes = rest;
         }
         let (blocks, rest) = bytes.as_chunks::<64>();
         for block in blocks {
-            engine.compress_one(&mut self.state, &words(block));
+            engine.compress_one(&mut self.state, &from_big_endian(block));
         }
         self.block[..rest.len()].copy_from_slice(rest);
     }
@@ -217,11 +229,7 @@ impl Sha256 {
         bytes[0] = 0x80;
         bytes[padding..padding + 8].copy_from_slice(&bits);
         self.update(engine, &bytes[..padding + 8]);
-        let mut hash = [0; 32];
-        for (to, from) in hash.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
-            *to = from.to_be_bytes();
-        }
-        hash
+        to_big_endian(&self.state)
     }
 }
 
@@ -231,14 +239,26 @@ impl Default for Sha256 {
     }
 }
 
-/// The big-endian words of a block.
+/// The words that are written as these bytes, four times as many.
 #[inline]
-fn words(block: &[u8; 64]) -> [u32; 16] {
-    let mut words = [0; 16];
-    for (to, from) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+pub fn from_big_endian<const B: usize, const W: usize>(bytes: &[u8; B]) -> [u32; W] {
+    const { assert!(B == 4 * W) };
+    let mut words = [0; W];
+    for (to, from) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
         *to = u32::from_be_bytes(*from);
     }
     words
+}
+
+/// The reverse of [`from_big_endian`].
+#[inline]
+pub fn to_big_endian<const W: usize, const B: usize>(words: &[u32; W]) -> [u8; B] {
+    const { assert!(B == 4 * W) };
+    let mut bytes = [0; B];
+    for (to, from) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *to = from.to_be_bytes();
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -306,7 +326,7 @@ mod tests {
                 block.push(0x80);
                 block.resize(62, 0);
                 block.extend(816u16.to_be_bytes());
-                let block = words(block.first_chunk().unwrap());
+                let block = from_big_endian::<64, 16>(block.first_chunk().unwrap());
                 value.copy_from_slice(&compress_by_itself(seed, block)[..4]);
                 step += 1;
             }

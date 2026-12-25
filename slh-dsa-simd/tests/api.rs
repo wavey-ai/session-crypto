@@ -157,6 +157,27 @@ fn nothing_secret_is_printed() {
     assert_eq!(printed, format!("SigningKey({:?})", key().public_key()));
 }
 
+/// Whatever comes from the network, the answer is no.
+#[test]
+fn garbage() {
+    let (public, signature) = signed();
+    let public = public.to_bytes();
+    let kernel = Kernel::for_signing();
+    for i in 0..200u32 {
+        let mut garbage = signature;
+        for (n, bytes) in garbage.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            // All of it, or from some node on.
+            if i < 100 || n > 4 * (i as usize - 100) {
+                let hash = internal::sha256(kernel, &[&i.to_le_bytes(), &n.to_le_bytes()]);
+                bytes.copy_from_slice(&hash[..16]);
+            }
+        }
+        for kernel in Kernel::all() {
+            assert!(!internal::verify(kernel, &public, &[MESSAGE], &garbage));
+        }
+    }
+}
+
 /// Every engine makes the same signatures and accepts those of the others, for more
 /// messages than NIST has vectors.
 #[test]

@@ -17,13 +17,13 @@
 //! signature is public. So is every root: a verifier computes it.
 
 use crate::hash::{
-    bytes, lane, node, side_by_side, Address, Kind, Message, Node, Seed, CHAINS, FORS_TREES,
+    bytes, lane, side_by_side, Address, Kind, Message, Node, Seed, CHAINS, FORS_TREES,
 };
 use crate::sha256::{Chains, Engine, Lanes};
 use crate::signature::{ForsSignature, LayerSignature};
 use secret_bytes::memcheck;
 
-/// The height of each of them, `h'`.
+/// The height of the trees that are on top of each other, `h'`.
 pub const HEIGHT: usize = 9;
 /// The height of a tree of FORS, `a`.
 pub const FORS_HEIGHT: usize = 12;
@@ -36,7 +36,7 @@ pub struct Signer<'a, E> {
     pub engine: E,
     pub seed: &'a Seed,
     /// `SK.seed`.
-    pub secret: &'a Lanes<1, 4>,
+    pub secret: &'a Node,
 }
 
 /// Which leaf the signature shows, and where the neighbours of its way to the root
@@ -49,7 +49,7 @@ fn secrets<E: Engine<L>, const L: usize>(
     address: impl Fn(usize) -> Address,
 ) -> Lanes<L, 4> {
     let mut message = Message::<L, 16>::new(1);
-    message.set_node(0, &side_by_side(|_| lane(signer.secret, 0)));
+    message.set_node(0, &side_by_side(|_| *signer.secret));
     for lane in 0..L {
         message.set_address(lane, &address(lane));
     }
@@ -106,11 +106,7 @@ fn wots_public_keys<E: Engine<L>, const L: usize>(
     leaves: &mut [Node; LEAVES],
 ) {
     let mut ends = Message::<L, 160>::new(CHAINS);
-    let mut chains = Chains::<L> {
-        address: Lanes([[0; L]; 5]),
-        step: Lanes([[0; L]; 1]),
-        value: Lanes([[0; L]; 4]),
-    };
+    let mut chains = Chains::<L>::new();
     for (n, leaves) in leaves.as_chunks_mut::<L>().0.iter_mut().enumerate() {
         let address = |kind, lane, chain| Address {
             layer,
@@ -164,11 +160,7 @@ pub fn walk<E: Engine<L>, const L: usize>(
     from: &[u8; CHAINS],
     to: &[u8; CHAINS],
 ) {
-    let mut chains = Chains::<L> {
-        address: Lanes([[0; L]; 5]),
-        step: Lanes([[0; L]; 1]),
-        value: Lanes([[0; L]; 4]),
-    };
+    let mut chains = Chains::<L>::new();
     let mut waiting = (0..CHAINS).filter(|i| from[*i] < to[*i]);
     // Which chain is in each lane, and how many steps are left.
     let mut lanes = [None::<(usize, u32)>; L];
@@ -323,9 +315,4 @@ pub fn fors_sign<E: Engine<L>, const L: usize>(
     // Whoever verifies the signature computes it.
     memcheck::mark_public(&mut key);
     key
-}
-
-/// The secret key as it is used here.
-pub fn secret(sk_seed: &[u8; 16]) -> Lanes<1, 4> {
-    Lanes(node(sk_seed).map(|w| [w]))
 }

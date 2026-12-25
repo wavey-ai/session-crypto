@@ -6,7 +6,7 @@
 //! The first block is the same for a key, so its state is kept ([`Seed`]). With one
 //! node or two (PRF, F and H) one more block is all.
 
-use crate::sha256::{Chains, Engine, Lanes, Sha256};
+use crate::sha256::{from_big_endian, to_big_endian, Chains, Engine, Lanes, Sha256};
 
 /// 16 bytes, as big-endian words: `n` is 16 in this parameter set.
 pub type Node = [u32; 4];
@@ -17,21 +17,11 @@ pub const CHAINS: usize = 35;
 pub const FORS_TREES: usize = 14;
 
 pub fn node(bytes: &[u8; 16]) -> Node {
-    u128::from_be_bytes(*bytes).to_words()
+    from_big_endian(bytes)
 }
 
 pub fn bytes(node: Node) -> [u8; 16] {
-    let [a, b, c, d] = node.map(u128::from);
-    (a << 96 | b << 64 | c << 32 | d).to_be_bytes()
-}
-
-trait ToWords {
-    fn to_words(self) -> Node;
-}
-impl ToWords for u128 {
-    fn to_words(self) -> Node {
-        [96, 64, 32, 0].map(|n| (self >> n) as u32)
-    }
+    to_big_endian(&node)
 }
 
 /// What an address is for, `type`.

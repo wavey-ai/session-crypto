@@ -28,7 +28,9 @@
 //!   processor and the memory, but not all that matter: if one of the lower trees
 //!   comes out wrong, the signature is valid, and together with a right one from the
 //!   same place it helps to forge others (Castelnovi, Martinelli, Prest, "Grafting
-//!   Trees", 2018). Do not sign where somebody may cause such errors.
+//!   Trees", 2018). If that is to be feared: sign twice with
+//!   [`SigningKey::sign_deterministic`], and give nothing away unless both are the
+//!   same.
 
 #![deny(unsafe_code)]
 
