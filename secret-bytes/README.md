@@ -12,9 +12,11 @@ What every crate of this workspace needs to handle secrets:
   index on it. Empty in normal builds.
 
 Comparing, selecting and looking up need no stack of their own, so they leave nothing
-there: `tests/residue.rs`. One exception is known: built for size, without LTO and with
-Rust 1.92, `Mask::look_up` leaves its index. Run it inside `with_clean_stack`, as
-x25519-simd does, the only crate here that uses it.
+there: `tests/residue.rs`. That is a property of the build, and two builds are known
+where it does not hold. Both are without LTO (`lto = "off"`, which is not Cargo's
+default): for size with Rust 1.92, `Mask::look_up` leaves its index; with
+`codegen-units = 16` written out, `Mask::equal_bytes` leaves the XOR of two words. So
+call them inside `with_clean_stack` when what they work on is secret.
 
 No dependencies, not even `libc`: the few functions of the operating system are
 declared here. **Not audited.**
