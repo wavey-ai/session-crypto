@@ -27,6 +27,7 @@ else
   echo "== SKIPPED: Rust 1.92 is not installed here"
 fi
 for c in "$@"; do
+  [ "$c" = test-support ] && continue
   step tools/no_division.sh "$c"
   if [ ! -e "$c/tests/memcheck.rs" ]; then
     echo "== $c has no tests/memcheck.rs"

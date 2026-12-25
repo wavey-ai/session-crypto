@@ -28,6 +28,8 @@ test-support = { path = "test-support" }
 [workspace.lints.rust]
 missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"
+# The first: see secret-bytes/src/memcheck.rs. The second is for the same with
+# MemorySanitizer, which nobody has written: valgrind has no AVX-512.
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(secret_bytes_memcheck)',
     'cfg(secret_bytes_msan)',
