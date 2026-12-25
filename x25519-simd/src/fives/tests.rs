@@ -28,12 +28,12 @@ fn assert_within(limbs: &[Four; 5], bound: u64) {
 fn limits_hold() {
     let f = OnRanges::default_for_ranges();
     // One type for both: the multiplication takes no more than 52 bits.
-    assert!(TIGHT < 1 << 52);
+    const { assert!(TIGHT < 1 << 52) };
     assert_within(&f.mul(tight(), tight()).0, TIGHT);
     assert_within(&f.sums_and_differences(tight()).0, TIGHT);
     assert_within(&f.middle(tight(), tight()).0, TIGHT);
     let all_ones = [u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 1];
-    let from_words = f.from_words(&[all_ones; 4]);
+    let from_words = f.load(&[all_ones; 4]);
     assert_within(&from_words.0, TIGHT);
     let next = crate::ladder::step(f, tight(), f.loose(from_words), Mask::NO);
     assert_within(&next.0, TIGHT);

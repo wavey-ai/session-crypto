@@ -36,7 +36,7 @@ fn limits_hold() {
     assert_within(&f.middle(loose(), tight()).0, LOOSE);
     assert_within(&f.loose(tight()).0, LOOSE);
     let all_ones = [u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 1];
-    let from_words = f.from_words(&[all_ones; 4]);
+    let from_words = f.load(&[all_ones; 4]);
     assert_within(&from_words.0, TIGHT);
     let next = crate::ladder::step(f, tight(), f.loose(from_words), Mask::NO);
     assert_within(&next.0, TIGHT);

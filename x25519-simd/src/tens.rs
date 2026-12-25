@@ -106,7 +106,7 @@ impl<L: Lanes> Four for Tens<L> {
     type Loose = LooseTens<L>;
 
     #[inline(always)]
-    fn from_words(self, w: &[[u64; 4]; 4]) -> TightTens<L> {
+    fn load(self, w: &[[u64; 4]; 4]) -> TightTens<L> {
         let cpu = self.0;
         let (m26, m25) = self.masks();
         let w0: L::Wide = Wide::new(cpu, [w[0][0], w[1][0], w[2][0], w[3][0]]);

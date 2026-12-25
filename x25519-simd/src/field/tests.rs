@@ -68,14 +68,13 @@ fn limits_hold() {
 #[test]
 fn limits_of_what_comes_from_elsewhere() {
     // `Fe::from_words`, the table and the constants: each limb has 51 bits.
-    assert!(super::MASK <= TIGHT);
+    const { assert!(super::MASK <= TIGHT) };
     // A negated entry of the table, 2·p minus limbs of 51 bits.
     assert!(super::TWO_P.iter().all(|l| *l <= LOOSE));
     // `to_scalars` of the ten limbs: two limbs of `tens::TIGHT` in one.
-    let [even, odd] = crate::tens::TIGHT;
-    assert!(even + (odd << 26) <= LOOSE);
+    const { assert!(crate::tens::TIGHT[0] + (crate::tens::TIGHT[1] << 26) <= LOOSE) };
     // `to_scalars` of the five limbs of `fives.rs`.
-    assert!(crate::fives::TIGHT <= LOOSE);
+    const { assert!(crate::fives::TIGHT <= LOOSE) };
 }
 
 /// Limbs to try, from the bound of the type down.

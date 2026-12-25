@@ -82,11 +82,27 @@ impl Point {
         }
     }
 
-    /// `2·self`: 4 multiplications and 4 squarings (section 3.3, for a = -1). T is
-    /// not read. All four of E, F, G and H are the negatives of those of the paper,
+    /// The point of an entry, with Z = 4: (2·E, 2·H, 4, E·H) with E = 2x and H = 2y,
+    /// which is what `NEUTRAL.add(entry)` gives, for one multiplication instead of 7.
+    /// The first two numbers of an entry are below 2^51 also when it is negated.
+    #[inline(always)]
+    fn of_entry(e: &Entry) -> Self {
+        let (plus, minus) = (Fe(e.0[0]), Fe(e.0[1]));
+        let (e_, h) = (plus.sub(&minus), plus.add(&minus));
+        Self {
+            x: e_.tight().double(),
+            y: h.tight().double(),
+            z: Fe([4, 0, 0, 0, 0]),
+            t: e_.mul(&h),
+        }
+    }
+
+    /// `2·self`: 4 multiplications and 4 squarings (section 3.3, for a = -1), or 3
+    /// and 4 without T if `T` is false, when the next is a doubling too, which does
+    /// not read it. All four of E, F, G and H are the negatives of those of the paper,
     /// so that their products are the same and no sum of three numbers is needed.
     #[inline(always)]
-    const fn double(&self) -> Self {
+    const fn double<const T: bool>(&self) -> Self {
         let a = self.x.squared();
         let b = self.y.squared();
         let c = self.z.squared().double();
@@ -99,7 +115,7 @@ impl Point {
             x: e.mul(&f),
             y: g.mul(&h),
             z: f.mul(&g),
-            t: e.mul(&h),
+            t: if T { e.mul(&h) } else { Fe::ZERO },
         }
     }
 
@@ -128,14 +144,14 @@ impl Entry {
 
     /// The negative of the point if `negative`: (y - x, y + x, -2d·x·y).
     #[inline(always)]
-    fn negate_if(&self, negative: Mask) -> Loose3 {
+    fn negate_if(&self, negative: Mask) -> Entry {
         let mut e = *self;
         let [plus, minus, xy2d] = &mut e.0;
         negative.swap(plus, minus);
         // Below 2^51 each, so that 2·p minus them is below LOOSE.
         let negated = Fe::ZERO.sub(&Fe(*xy2d));
         negative.assign(xy2d, &negated.0);
-        e.loose()
+        e
     }
 }
 
@@ -167,7 +183,7 @@ const fn table() -> [[[u64; 15]; 8]; 32] {
         // 16^2 times as much for the next row.
         let mut i = 0;
         while i < 8 {
-            row = row.double();
+            row = row.double::<false>();
             i += 1;
         }
         // `double` does not compute T, so z is made 1 again.
@@ -237,7 +253,7 @@ fn digits(scalar: &[u8; 32]) -> [i8; 64] {
 /// `e·16^(2j)·B`, from row j of the table, without a branch or an address that
 /// depends on e: all eight entries of the row are read.
 #[inline(always)]
-fn look_up(j: usize, e: i8) -> Loose3 {
+fn look_up(j: usize, e: i8) -> Entry {
     let negative = Mask::from_bit((e as u8 >> 7).into());
     let magnitude = u64::from(negative.select(e.wrapping_neg(), e) as u8);
     // For 0 no entry is taken, and the row stays all zero; the neutral point is
@@ -247,7 +263,8 @@ fn look_up(j: usize, e: i8) -> Loose3 {
     let one = Mask::is_zero(magnitude).select(1, 0);
     row[0] |= one;
     row[5] |= one;
-    Entry(*row.as_chunks().0.as_array().expect("three numbers")).negate_if(negative)
+    let numbers = <[[u64; 5]; 3]>::try_from(row.as_chunks::<5>().0).expect("three numbers");
+    Entry(numbers).negate_if(negative)
 }
 
 /// The u-coordinate of scalar·B, in words. The scalar is clamped: a multiple of 8,
@@ -256,13 +273,13 @@ fn look_up(j: usize, e: i8) -> Loose3 {
 pub(crate) fn base_multiple(scalar: &[u8; 32]) -> [u64; 4] {
     let e = digits(scalar);
     // Σ over the odd digits, times 16, plus Σ over the even ones.
-    let mut sum = Point::NEUTRAL;
-    for j in 0..32 {
-        sum = sum.add(&look_up(j, e[2 * j + 1]));
+    let mut sum = Point::of_entry(&look_up(0, e[1]));
+    for j in 1..32 {
+        sum = sum.add(&look_up(j, e[2 * j + 1]).loose());
     }
-    sum = sum.double().double().double().double();
+    sum = sum.double::<false>().double::<false>().double::<false>().double::<true>();
     for j in 0..32 {
-        sum = sum.add(&look_up(j, e[2 * j]));
+        sum = sum.add(&look_up(j, e[2 * j]).loose());
     }
     // u = (1 + y)/(1 - y) = (Z + Y)/(Z - Y). Never a division by zero: y = 1 only
     // for the neutral point, and scalar·B is not that, as B has a prime order of

@@ -82,7 +82,7 @@ impl<W: Words> Four for Fives<W> {
     type Loose = FiveLimbs<W>;
 
     #[inline(always)]
-    fn from_words(self, w: &[[u64; 4]; 4]) -> FiveLimbs<W> {
+    fn load(self, w: &[[u64; 4]; 4]) -> FiveLimbs<W> {
         let m = self.all(M51);
         let w0 = W::new(self.0, [w[0][0], w[1][0], w[2][0], w[3][0]]);
         let w1 = W::new(self.0, [w[0][1], w[1][1], w[2][1], w[3][1]]);

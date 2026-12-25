@@ -48,3 +48,18 @@ fn nothing_of_the_secret_is_left_on_the_stack() {
         check(&format!("shared_secret {kernel:?}"), &left, [&[], &[]]);
     }
 }
+
+/// The test finds what it should: a copy of the secret in a frame that has returned.
+#[test]
+fn a_copy_on_the_stack_is_found() {
+    #[inline(never)]
+    fn leave(secret: &[u8; 32]) {
+        let mut copy = *secret;
+        std::hint::black_box(&mut copy);
+    }
+    let left = left_behind(SECRETS, |s| leave(s));
+    println!("counter-example: {} words", left.len());
+    if !cfg!(debug_assertions) {
+        assert!(left.iter().any(|l| l.first_is_part_of(&SECRETS[0])));
+    }
+}

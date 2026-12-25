@@ -14,7 +14,7 @@ pub(crate) trait Four: Copy {
     type Loose: Copy;
 
     /// `words[lane]` is a number below 2^255, in words of 64 bits, the lowest first.
-    fn from_words(self, words: &[[u64; 4]; 4]) -> Self::Tight;
+    fn load(self, words: &[[u64; 4]; 4]) -> Self::Tight;
     /// The number in each lane.
     fn to_scalars(self, a: Self::Tight) -> [field::Loose; 4];
 

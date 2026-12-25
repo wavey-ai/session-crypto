@@ -67,8 +67,8 @@ pub(crate) fn four<F: Four>(f: F, k: &[u64; 4], u: &[u64; 4]) -> [u64; 4] {
     let mut x1 = *u;
     x1[3] &= u64::MAX >> 1;
     let one = [1, 0, 0, 0];
-    let mut points = f.from_words(&[one, [0; 4], x1, one]);
-    let one_x1 = f.loose(f.from_words(&[one, one, one, x1]));
+    let mut points = f.load(&[one, [0; 4], x1, one]);
+    let one_x1 = f.loose(f.load(&[one, one, one, x1]));
     let mut swapped = 0;
     for i in (0..255).rev() {
         let bit = bit(k, i);
