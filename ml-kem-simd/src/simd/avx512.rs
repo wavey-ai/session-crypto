@@ -180,11 +180,11 @@ impl Simd for Avx512 {
 }
 
 /// `table[i]` for each `i`, as indices of bytes.
-const fn bytes(per_group: usize, group: usize, at: &[u8]) -> [u8; 64] {
+const fn bytes<const PER_GROUP: usize>(group: usize, at: &[u8; PER_GROUP]) -> [u8; 64] {
     let mut table = [0; 64];
     let mut i = 0;
     while i < 64 {
-        table[i] = (i / per_group * group) as u8 + at[i % per_group];
+        table[i] = (i / PER_GROUP * group) as u8 + at[i % PER_GROUP];
         i += 1;
     }
     table
@@ -218,7 +218,7 @@ fn store_bytes<const LEN: usize>(to: &mut [u8; LEN], v: __m512i) {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 fn twelve_bits(x: __m512i) -> __m512i {
-    static PLACE: [u8; 64] = bytes(4, 3, &[0, 1, 1, 2]);
+    static PLACE: [u8; 64] = bytes(3, &[0, 1, 1, 2]);
     let x = _mm512_permutexvar_epi8(constant(&PLACE), x);
     let x = _mm512_srlv_epi16(x, _mm512_set1_epi32(4 << 16));
     _mm512_and_si512(x, _mm512_set1_epi16(0xFFF))
@@ -310,7 +310,7 @@ fn noise(s: Avx512, bytes: &[u8; 128], table: &NoiseTable, to: &mut Poly) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 fn encode(s: Avx512, p: &Poly, f: Factor, to: &mut [u8; 384]) {
-    static PACK: [u8; 64] = bytes(3, 4, &[0, 1, 2]);
+    static PACK: [u8; 64] = bytes(4, &[0, 1, 2]);
     let (f, q) = (s.factor(f), _mm512_set1_epi16(Q));
     let merge = _mm512_set1_epi32(1 | 1 << 28);
     for (i, to) in to.as_chunks_mut::<48>().0.iter_mut().enumerate() {
@@ -349,7 +349,7 @@ fn compress<const D: u32>(x: __m512i) -> __m512i {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 fn compress_10(s: Avx512, p: &Poly, e: &Poly, to: &mut [u8; 320]) {
-    static PACK: [u8; 64] = bytes(5, 8, &[0, 1, 2, 3, 4]);
+    static PACK: [u8; 64] = bytes(8, &[0, 1, 2, 3, 4]);
     let merge = _mm512_set1_epi32(1 | 1 << 26);
     let shift = _mm512_set1_epi64(12);
     for (i, to) in to.as_chunks_mut::<40>().0.iter_mut().enumerate() {
@@ -363,7 +363,7 @@ fn compress_10(s: Avx512, p: &Poly, e: &Poly, to: &mut [u8; 320]) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 fn decompress_10(s: Avx512, bytes: &[u8; 320], to: &mut Poly) {
-    static PLACE: [u8; 64] = self::bytes(8, 5, &[0, 1, 1, 2, 2, 3, 3, 4]);
+    static PLACE: [u8; 64] = self::bytes(5, &[0, 1, 1, 2, 2, 3, 3, 4]);
     let to_top = _mm512_set1_epi64(6 | 4 << 16 | 2 << 32);
     let (mask, q) = (_mm512_set1_epi16(1023 << 5), _mm512_set1_epi16(Q));
     for (i, bytes) in bytes.as_chunks::<40>().0.iter().enumerate() {

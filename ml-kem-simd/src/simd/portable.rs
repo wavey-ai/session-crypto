@@ -225,4 +225,8 @@ fn message(_: Portable, v: &Poly, w: &Poly, to: &mut [u8; 32]) {
     }
 }
 
+#[cfg(not(secret_bytes_memcheck))]
 super::backend!(Portable, [], [4, 4, 2, 7]);
+// So that valgrind sees the code of `lanes.rs` with the lanes of AVX-512 too.
+#[cfg(secret_bytes_memcheck)]
+super::backend!(Portable, [], [8, 4, 8, 8]);

@@ -3,9 +3,10 @@
 //!     cargo run --release --example speed [operation] [rounds]
 //!
 //! For exact instruction counts, two runs under `perf stat -e instructions:u` with
-//! different numbers of rounds, and the difference: see `tools/instructions.sh`.
+//! different numbers of rounds, and the difference.
 
 use ml_kem_simd::{DecapsulationKey, EncapsulationKey};
+use std::cell::Cell;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -28,36 +29,68 @@ fn main() {
         println!("{name:44} {best:9.0} ns");
     };
 
-    let (seed, m) = ([7; 64], [9; 32]);
-    let key = DecapsulationKey::from_seed(&seed);
-    let ek = *key.encapsulation_key();
+    // Sixteen keys in turn, or the processor learns by heart which numbers `SampleNTT`
+    // leaves out.
+    let seeds: [[u8; 64]; 16] = std::array::from_fn(|i| [i as u8; 64]);
+    let m = [9; 32];
+    let keys = seeds.map(|seed| DecapsulationKey::from_seed(&seed));
+    let written = keys.each_ref().map(|key| {
+        let mut dk = [0; 2400];
+        key.write_bytes(&mut dk);
+        dk
+    });
+    let sent = keys.each_ref().map(|key| *key.encapsulation_key());
+    let checked = sent.map(|ek| EncapsulationKey::new(&ek).expect("valid"));
+    let expanded = checked.each_ref().map(EncapsulationKey::expand);
+    let received = expanded.each_ref().map(|ek| {
+        let (mut c, mut k) = ([0; 1088], [0; 32]);
+        ek.encapsulate_deterministic(&m, &mut c, &mut k);
+        c
+    });
+    let count = Cell::new(0);
+    let next = || {
+        count.set((count.get() + 1) % 16);
+        count.get()
+    };
     let (mut c, mut k, mut dk) = ([0; 1088], [0; 32], [0; 2400]);
-    key.write_bytes(&mut dk);
-    let checked = EncapsulationKey::new(&ek).expect("valid");
-    let expanded = checked.expand();
-    expanded.encapsulate_deterministic(&m, &mut c, &mut k);
-    let received = c;
 
     run("generate", &mut || {
-        black_box(DecapsulationKey::from_seed(black_box(&seed)));
+        black_box(DecapsulationKey::from_seed(black_box(&seeds[next()])));
     });
-    run("write", &mut || key.write_bytes(black_box(&mut dk)));
+    run("write", &mut || {
+        keys[next()].write_bytes(black_box(&mut dk))
+    });
     run("check", &mut || {
-        black_box(EncapsulationKey::new(black_box(&ek)).expect("valid"));
+        black_box(EncapsulationKey::new(black_box(&sent[next()])).expect("valid"));
     });
     run("encapsulate", &mut || {
-        checked.encapsulate_deterministic(black_box(&m), &mut c, &mut k);
+        checked[next()].encapsulate_deterministic(black_box(&m), &mut c, &mut k);
         black_box((&c, &k));
     });
     run("again encapsulate, expanded key", &mut || {
-        expanded.encapsulate_deterministic(black_box(&m), &mut c, &mut k);
+        expanded[next()].encapsulate_deterministic(black_box(&m), &mut c, &mut k);
         black_box((&c, &k));
     });
     run("decapsulate", &mut || {
-        key.decapsulate(black_box(&received), &mut k);
+        let i = next();
+        keys[i].decapsulate(black_box(&received[i]), &mut k);
         black_box(&k);
     });
     run("read", &mut || {
-        black_box(DecapsulationKey::from_bytes(black_box(&dk)).expect("valid"));
+        black_box(DecapsulationKey::from_bytes(black_box(&written[next()])).expect("valid"));
+    });
+    // Both sides of a key exchange: a server checks and encapsulates, a client generates
+    // and decapsulates.
+    run("server", &mut || {
+        let ek = EncapsulationKey::new(black_box(&sent[next()])).expect("valid");
+        ek.encapsulate_deterministic(black_box(&m), &mut c, &mut k);
+        black_box((&c, &k));
+    });
+    run("client", &mut || {
+        let i = next();
+        let key = DecapsulationKey::from_seed(black_box(&seeds[i]));
+        black_box(key.encapsulation_key());
+        key.decapsulate(black_box(&received[i]), &mut k);
+        black_box(&k);
     });
 }

@@ -49,7 +49,9 @@ impl Factor {
     pub(crate) const fn new(w: i32) -> Self {
         assert!(0 <= w && w < 3329);
         let w = if w > 1664 { w - 3329 } else { w };
-        Self([w as i16, (w * 65536 + 3329).div_euclid(2 * 3329) as i16])
+        // Rounded down, also for a negative `w`: hence `+ q` and `- 2^15`.
+        let round = ((w + 3329) * 65536 + 3329) / (2 * 3329) - 32768;
+        Self([w as i16, round as i16])
     }
 
     /// Multiplication by one: a plain reduction.
@@ -87,7 +89,7 @@ impl NoiseTable {
         let mut i = 0;
         while i < 16 {
             let x = (i & 1) + (i >> 1 & 1) - (i >> 2 & 1) - (i >> 3);
-            let x = (x * factor).rem_euclid(3329);
+            let x = (x * factor + 2 * 3329) % 3329;
             let x = if x > 1664 { x - 3329 } else { x };
             t.words[i as usize] = x as i16;
             t.words[i as usize + 16] = x as i16;
@@ -144,6 +146,8 @@ pub(crate) struct Zetas {
 }
 
 impl Zetas {
+    /// For 8, 16 or 32 lanes. Like all of these it runs only when this is compiled, and
+    /// it is written without divisions for the sake of `tools/no_division.sh`.
     pub(crate) const fn new(lanes: usize) -> Self {
         let mut z = Self {
             forward: [Factor([0; 2]); 128],
@@ -184,11 +188,13 @@ impl Zetas {
         while len >= 2 {
             at = transposed(at, lanes, len);
             let mut pair = 0;
-            while pair < 128 / lanes {
+            while lanes * pair < 128 {
                 let mut k = 0;
                 while k < lanes {
-                    let block = (2 * lanes * pair + at[1][k]) / (2 * len);
-                    let (f, i) = (z.forward[128 / len + block], z.inverse[128 / len + block]);
+                    let log_len = len.trailing_zeros();
+                    let block = (2 * lanes * pair + at[1][k]) >> (log_len + 1);
+                    let zeta = (128 >> log_len) + block;
+                    let (f, i) = (z.forward[zeta], z.inverse[zeta]);
                     let mut half = 0;
                     while half < 2 {
                         z.inner_forward[level(len)][half][lanes * pair + k] = f.0[half];
@@ -211,9 +217,9 @@ pub(crate) const fn transposed(x: [[usize; 32]; 2], lanes: usize, len: usize) ->
     let mut y = [[0; 32]; 2];
     let mut k = 0;
     while k < lanes {
-        let (odd, in_pair) = (k / len % 2, k - k / len % 2 * len);
-        y[0][k] = x[odd][in_pair];
-        y[1][k] = x[odd][in_pair + len];
+        let odd = (k & len != 0) as usize;
+        y[0][k] = x[odd][k & !len];
+        y[1][k] = x[odd][k | len];
         k += 1;
     }
     y
