@@ -4,7 +4,7 @@
 //!
 //! | System | Source |
 //! |---|---|
-//! | Linux, Android | system call `getrandom` (Linux 3.17), flags 0 |
+//! | Linux, Android | system call `getrandom` (Linux 3.17), flags 0; where there is none, or a sandbox forbids it, `/dev/urandom` |
 //! | FreeBSD, DragonFly, NetBSD, illumos | `getrandom` (12.0, 5.7, 10.0, 2015), flags 0 |
 //! | Solaris | `getrandom` (11.3), `GRND_RANDOM`: without it, it does not wait |
 //! | macOS, OpenBSD, WASI | `getentropy` (10.12, 5.6, wasi-libc) |
@@ -12,8 +12,10 @@
 //! | Windows | `ProcessPrng` (Windows 10) |
 //!
 //! They wait, once after the computer has started, until the system has gathered
-//! enough entropy. There is no other source if one fails, no `/dev/urandom` and
-//! no processor instruction, and no state in the process that a `fork` would
+//! enough entropy; `/dev/urandom` does not, so it is read only once `/dev/random` says
+//! that this is so. It is the same generator of the kernel by another door, and only for
+//! the errors `ENOSYS` and, but on Android, `EPERM`. There is no other source if one
+//! fails, no processor instruction, and no state in the process that a `fork` would
 //! duplicate (but for what `CCRandomGenerateBytes` does itself). A system that is
 //! not in the table is a compile error. The tests of this workspace run on Linux,
 //! macOS and Windows only; for the others it is checked that it compiles.
@@ -93,7 +95,11 @@ fn fill_from(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+mod device;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod system {
+    use super::device;
     use core::ffi::{c_long, c_uint, c_void};
     use std::io;
 
@@ -158,7 +164,10 @@ mod system {
                 flags,
             )
         };
-        usize::try_from(n).map_err(|_| io::Error::last_os_error())
+        usize::try_from(n).or_else(|_| match io::Error::last_os_error() {
+            error if device::call_is_missing(&error) => device::read(bytes),
+            error => Err(error),
+        })
     }
 }
 
@@ -435,6 +444,12 @@ mod tests {
     #[test]
     fn the_system_fills_all() {
         writes_all(fill_random);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn the_device_fills_all() {
+        writes_all(|b| fill_from(b, usize::MAX, device::read));
     }
 
     /// What iOS uses is in macOS too.
