@@ -436,3 +436,56 @@ pub(crate) fn run(kernel: Kernel, used: usize, flat: &mut [u64], stride: usize, 
 pub(crate) fn fills(kernel: Kernel) -> core::ops::RangeInclusive<usize> {
     kernel.fills()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No branch and no address depends on the states, says valgrind, in every
+    /// set of kernels that it lets this processor run (not AVX-512). Run with the
+    /// flags of `tools/memcheck.sh`, and `--lib`.
+    #[cfg(secret_bytes_memcheck)]
+    #[test]
+    fn memcheck_every_set() {
+        use secret_bytes::memcheck::{findings, is_secret, mark_secret};
+        for set in Set::available() {
+            for n in 1..=9 {
+                let mut flat = vec![7u64; 25 * n];
+                mark_secret(&mut flat[..]);
+                let found = findings(|| set.permute(&mut flat, n));
+                assert_eq!(found, 0, "{set:?}, {n}");
+                assert!(is_secret(&flat[..]));
+            }
+            println!("{set:?}: nothing found");
+        }
+    }
+
+    /// About how long each kernel takes, on a machine that nothing else uses:
+    ///
+    ///     cargo test --release -p keccak-simd --lib -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a test"]
+    fn kernel_speed() {
+        let mut kernels: Vec<Kernel> = Set::available().iter().flat_map(|s| s.kernels()).collect();
+        kernels.sort_by_key(|k| format!("{k:?}"));
+        kernels.dedup();
+        for kernel in kernels {
+            for used in kernel.fills() {
+                let mut flat = vec![7u64; 25 * used];
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let start = std::time::Instant::now();
+                    for _ in 0..20_000 {
+                        // SAFETY: the kernel is in a set that this processor has.
+                        unsafe { kernel.run(used, &mut flat, used, 0) };
+                    }
+                    let ns = start.elapsed().as_nanos() as f64 / 20_000.0;
+                    best = best.min(ns);
+                }
+                std::hint::black_box(&flat);
+                let each = best / used as f64;
+                println!("{kernel:?} with {used}: {best:.0} ns, {each:.0} ns for each state");
+            }
+        }
+    }
+}
