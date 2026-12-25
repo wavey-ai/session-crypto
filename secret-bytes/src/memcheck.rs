@@ -15,8 +15,9 @@
 //! **What it does not find**: an instruction whose time depends on its operands,
 //! which is a division on most processors. What valgrind has not run. And
 //! anything in kernels with instructions that valgrind does not have: 3.25 has
-//! neither AVX-512 nor VAES or GFNI, and tells the program so, which then takes
-//! another kernel.
+//! neither AVX-512 nor SHA-NI, VAES or GFNI, and tells the program so, which then
+//! takes another kernel. Nothing fails if that happens: let a test say which kernels
+//! it expects.
 //!
 //! In a library, [`mark_public`] and [`public`] belong where a value that was
 //! made from a secret is made public on purpose, as a public key or the answer

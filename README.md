@@ -69,8 +69,9 @@ The names are working names. Nothing here is published.
 release build, `cargo test --release`.
 
 What these do not show: memcheck sees only code that valgrind can run, and valgrind
-(3.25) has no AVX-512, VAES or GFNI, so those kernels need another way, at least
-reading them. The search of the stack is about one build, by one compiler, for one
+(3.25) has no AVX-512, SHA-NI, VAES or GFNI, so those kernels need another way, at
+least reading them. It says nothing if one is left out: a test has to look at which
+have run. The search of the stack is about one build, by one compiler, for one
 processor.
 
 ## Licence
