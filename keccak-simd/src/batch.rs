@@ -149,10 +149,28 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
                 // `read` does for the bytes of a word.
                 let first = self.used / 8;
                 let words = &self.state.words()[first..first + len / 8];
-                for (j, out) in out.iter_mut().enumerate() {
-                    let (out, _) = out[done..done + len].as_chunks_mut::<8>();
-                    for (out, word) in out.iter_mut().zip(words) {
-                        *out = word[j].to_le_bytes();
+                if N <= 8 {
+                    // A word of all states at a time, where they are next to
+                    // each other. State by state, a build for a processor with
+                    // AVX-512 gathered the words of a state, and four streams of
+                    // SHAKE128 took 2,929 cycles on Zen 5 against 2,817 (2,730
+                    // against 2,670 for any x86-64). For more than eight it was
+                    // slower than state by state (thirty streams 31,470 cycles
+                    // against 22,588), and the frame would grow with `N`.
+                    let mut outs = out
+                        .each_mut()
+                        .map(|out| out[done..done + len].as_chunks_mut::<8>().0);
+                    for (k, word) in words.iter().enumerate() {
+                        for (out, word) in outs.iter_mut().zip(word) {
+                            out[k] = word.to_le_bytes();
+                        }
+                    }
+                } else {
+                    for (j, out) in out.iter_mut().enumerate() {
+                        let (out, _) = out[done..done + len].as_chunks_mut::<8>();
+                        for (out, word) in out.iter_mut().zip(words) {
+                            *out = word[j].to_le_bytes();
+                        }
                     }
                 }
             } else {

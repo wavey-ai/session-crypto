@@ -82,12 +82,16 @@ pub(super) fn after_avx512() {
             "zmm24" "zmm25" "zmm26" "zmm27" "zmm28" "zmm29" "zmm30" "zmm31");
 }
 
-/// Without x18, which belongs to the system.
+/// Without x18 where it belongs to the system (Apple's, Windows, Android). On Linux
+/// the compiler uses it as any other, and the scalar kernel did: under qemu-user,
+/// `tests/residue.rs` found words of the states in the frame of a signal after it.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn general() {
     zeroes!(0u64, "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8"
             "x9" "x10" "x11" "x12" "x13" "x14" "x15" "x16" "x17");
+    #[cfg(target_os = "linux")]
+    zeroes!(0u64, "x18");
 }
 
 /// Without v8 to v15, of which half is the caller's: the scalar kernel does not use them,

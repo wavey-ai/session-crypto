@@ -284,7 +284,12 @@ fn word_to_part(mut word: u64, bytes: &mut [u8]) {
 /// Permutes every state, with the kernels of `crate::kernels`.
 #[inline]
 fn permute<const N: usize>(words: &mut [[u64; N]; 25]) {
-    crate::kernels::permute(words.as_flattened_mut(), N);
+    if let Ok(one) = <&mut [u64; 25]>::try_from(words.as_flattened_mut()) {
+        // N is 1, and this is known when it is compiled.
+        crate::kernels::permute_one(one);
+    } else {
+        crate::kernels::permute(words.as_flattened_mut(), N);
+    }
 }
 
 /// FIPS 202 as it is written, one state at a time: what the kernels are tested
@@ -428,6 +433,33 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Each kernel on states stored by themselves: one, for those that take one,
+    /// and as many as it is wide.
+    #[test]
+    fn every_kernel_by_itself_like_the_reference() {
+        let mut kernels: Vec<Kernel> = Set::available().iter().flat_map(|s| s.kernels()).collect();
+        kernels.sort_by_key(|k| format!("{k:?}"));
+        kernels.dedup();
+        for kernel in kernels {
+            for seed in 0..5 {
+                if crate::kernels::fills(kernel).contains(&1) {
+                    let mut one: [u64; 25] = random(1, seed).try_into().expect("one state");
+                    let expected = by_reference(&one, 1, 0);
+                    crate::kernels::run_one(kernel, &mut one);
+                    assert_eq!(one, expected, "{kernel:?} by itself");
+                }
+                let n = crate::kernels::width(kernel);
+                let mut flat = random(n, seed + 50);
+                let before = flat.clone();
+                crate::kernels::run_whole(kernel, &mut flat);
+                for k in 0..n {
+                    let got: [u64; 25] = from_fn(|i| flat[i * n + k]);
+                    assert_eq!(got, by_reference(&before, n, k), "{kernel:?} on {n}: {k}");
                 }
             }
         }
