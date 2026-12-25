@@ -20,7 +20,7 @@ ciphertexts with 11 and 5 bits for the second.
 
 A `DecapsulationKey` (10 kB, on the heap) keeps the matrix, its secret transforms and
 the hash of its public key, so that a decapsulation does not make the matrix again:
-that is more than half of the work in libraries that start from the 2400 bytes of the
+that would be 27 of 44 permutations of Keccak for who starts from the 2400 bytes of the
 standard. `EncapsulationKey::expand` does the same for those who encapsulate to one key
 more than once. `write_bytes` and `from_bytes` are the form of the standard,
 `from_seed` the 64 bytes that a key can be made from again.
@@ -52,7 +52,7 @@ more than once. `write_bytes` and `from_bytes` are the form of the standard,
   same generic code that the kernels are made of on intervals instead of numbers, for
   8, 16 and 32 lanes, from the largest inputs that there can be (12-bit coefficients
   that are not less than `q` included). No sum leaves `i16`, or `i32` in products. This
-  has found a mistake that no random test had.
+  has found one, which random inputs would hardly ever have shown.
 * **Every value.** Multiplication by each constant, encoding, compression,
   decompression and the decoding of messages are compared with the definition for all
   65,536 or 4,096 inputs, or for all within the bounds, with every kernel.
@@ -70,13 +70,51 @@ more than once. `write_bytes` and `from_bytes` are the form of the standard,
 * **Divisions**: none, `tools/no_division.sh ml-kem-simd` (KyberSlash).
 * **The stack**: `tests/residue.rs`, and `src/tests/residue.rs` with every kernel.
 
-On that day a million random keys, encapsulations, decapsulations, rejections and
-damaged keys gave the same as OpenSSL 4.1.0 and as libcrux-ml-kem 0.0.13, with AVX-512
-and with AVX2. That program is not here: it needs both.
+On that day a million rounds with random keys, messages, wrong ciphertexts and damaged
+keys gave the same as OpenSSL 4.1.0 and as libcrux-ml-kem 0.0.13, once with AVX-512 and
+once with AVX2. That program is not here: it needs both. With NEON only the tests here
+have run.
 
 What is not checked: anything on hardware, such as power or faults. The matrix is
 public, and time depends on it.
 
 ## Speed
 
-SPEED
+Measured on 25 December 2026 with `examples/speed.rs`, sixteen keys in turn, against
+libcrux-ml-kem 0.0.13 with the same inputs. Instructions in user mode are exact; cycles
+are the least of many short runs on **shared, busy machines**, and only an indication.
+"Scalar" is with the keccak-simd of the first commit, "vector" with the kernels that it
+has had since (its commit `2fa1800`). A key here is made with everything that a
+decapsulation needs, which starts from it; libcrux makes the matrix again.
+
+| Instructions | libcrux | scalar Keccak | vector Keccak |
+|---|---|---|---|
+| Zen 3 (AVX2): generate | 217,579 | 316,315 | **110,091** |
+| encapsulate | 211,070 | 318,033 | **95,982** |
+| decapsulate | 222,766 | 151,929 | **65,189** |
+| check a public key | 15,499 | 992 | 992 |
+| Zen 5 (AVX-512): generate | 210,704 | 368,100 | **56,254** |
+| encapsulate | 204,427 | 304,057 | **48,492** |
+| decapsulate | 215,578 | 156,874 | **39,103** |
+| check a public key | 14,866 | 441 | 441 |
+| Apple M4 (NEON, SHA-3): generate | not measured | | 101,548 |
+| encapsulate | not measured | | 90,786 |
+| decapsulate | not measured | | 52,466 |
+
+| Cycles, about | libcrux | scalar Keccak | vector Keccak |
+|---|---|---|---|
+| Zen 3: generate | 92,000 | 68,000 | **30,000** |
+| encapsulate | 83,000 | 64,000 | **27,000** |
+| decapsulate | 84,000 | 32,000 | **20,000** |
+| Zen 5: generate | 82,000 | 63,000 | **18,000** |
+| encapsulate | 69,000 | 55,000 | **15,000** |
+| decapsulate | 74,000 | 27,000 | **12,000** |
+
+With the scalar Keccak, `generate` and `encapsulate` need more instructions than
+libcrux, which has a Keccak for four states: seven permutations at a time are then seven
+one after the other. They took fewer cycles all the same.
+
+On the M4 the cycles were about 22,000, 21,000 and 11,000, at 2.7 GHz, which is what its
+efficiency cores have; libcrux was not run there. Encapsulating again to the same expanded
+key takes 27,276 instructions on Zen 3 and 11,659 on Zen 5; reading a key of 2400 bytes
+72,595 and 39,022, since that makes the matrix.
