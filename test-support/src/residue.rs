@@ -9,9 +9,10 @@
 //!
 //! This is about the compiled code. It holds for the compiler, the target, the
 //! optimisation level and the inlining that the test was built with: run it with
-//! `--release`, which has this workspace's `lto = "thin"`.
+//! `--release`, which has this workspace's `lto = "thin"`. (The example is not run:
+//! documentation tests are not optimised, and leave what they like.)
 //!
-//! ```
+//! ```no_run
 //! use test_support::residue;
 //!
 //! let mut out = [0u8; 32];
@@ -90,6 +91,44 @@ pub fn left_behind<S: Copy>(secrets: [S; 2], mut call: impl FnMut(&S)) -> Vec<Le
     }
     left
 }
+
+/// How much further down the stack the call wrote than the `wiped` bytes that it
+/// overwrote with zeroes at its end; `None` if there are not as many zeroes in a row.
+/// What the call does after that, to free memory say, writes over the upper ones again:
+/// for `wiped`, take a few kB less than what the function wipes.
+///
+/// A few bytes, up to [`OF_THE_WIPE`], are of the function that does the wiping. If it is
+/// more, something in the call needed more of the stack than was wiped, and if
+/// [`left_behind`] found nothing, that is only because what lies there was not made from
+/// the secret, in this build.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+pub fn deeper_than_wiped(wiped: usize, mut call: impl FnMut()) -> Option<usize> {
+    const PAINT: u8 = 0xA5;
+    // The first call of a function in a shared library goes through the linker, which
+    // needs more of the stack than the function.
+    call();
+    let mut stack = crate::stack::Stack::new();
+    let mut deeper = 0;
+    for position in 0..4 {
+        let after = stack.after_on(PAINT, position, &mut call);
+        let deepest = after.iter().position(|b| *b != PAINT)?;
+        // Where the lowest run of zeroes begins that is long enough.
+        let mut zeroes = 0;
+        let end = after.iter().position(|b| {
+            zeroes = if *b == 0 { zeroes + 1 } else { 0 };
+            zeroes == wiped
+        })?;
+        deeper = deeper.max(end + 1 - wiped - deepest);
+    }
+    Some(deeper)
+}
+
+/// What `secret_bytes::wipe_stack` itself uses below the bytes that it wipes, at the most:
+/// the address that `memset` returns to, and room to align it.
+pub const OF_THE_WIPE: usize = 64;
 
 /// # Panics
 ///

@@ -32,3 +32,23 @@ fn finds_nothing_if_there_is_nothing() {
     });
     residue::assert_none(&left);
 }
+
+/// Whether what is wiped is as much as what was used.
+#[test]
+fn says_if_a_call_goes_deeper_than_it_wipes() {
+    #[inline(never)]
+    fn use_and_wipe<const USED: usize, const WIPED: usize>() {
+        #[inline(never)]
+        fn fill<const N: usize>(with: u8) {
+            black_box([with; N]);
+        }
+        fill::<USED>(7);
+        fill::<WIPED>(0);
+    }
+    let enough = residue::deeper_than_wiped(4000, use_and_wipe::<2000, 4000>);
+    assert!(enough.is_some_and(|n| n <= residue::OF_THE_WIPE));
+    let too_little = residue::deeper_than_wiped(4000, use_and_wipe::<4400, 4000>);
+    assert!(too_little.is_some_and(|n| n > 300));
+    let nothing = residue::deeper_than_wiped(4000, use_and_wipe::<4400, 100>);
+    assert!(nothing.is_none());
+}

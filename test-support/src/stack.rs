@@ -78,7 +78,12 @@ impl Stack {
     /// The stack below the frame that calls `f`, lowest address first, after `f`
     /// has run on it. `f` must not panic. `position` is where in a cache line
     /// that frame is, modulo four.
-    pub fn after(&mut self, position: usize, mut f: impl FnMut()) -> &[u8] {
+    pub fn after(&mut self, position: usize, f: impl FnMut()) -> &[u8] {
+        self.after_on(0, position, f)
+    }
+
+    /// The same on a stack that is not zeroed before, but filled with `paint`.
+    pub fn after_on(&mut self, paint: u8, position: usize, mut f: impl FnMut()) -> &[u8] {
         let size = Self::LAYOUT.size();
         let mut job = Job {
             f: &mut f,
@@ -90,7 +95,7 @@ impl Stack {
         // user until the thread has been joined; `job` outlives the thread for
         // the same reason.
         unsafe {
-            self.base.write_bytes(0, size);
+            self.base.write_bytes(paint, size);
             assert_eq!(pthread_attr_init(&mut attr), 0);
             assert_eq!(pthread_attr_setstack(&mut attr, self.base.cast(), size), 0);
             let arg = (&raw mut job).cast();
