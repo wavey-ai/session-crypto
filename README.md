@@ -66,12 +66,17 @@ The names are working names. Nothing here is published.
     tools/acvp_subset.py             takes the usable tests out of a vector file
 
 `tests/residue.rs` of a crate looks for what is left on the stack; it counts in a
-release build, `cargo test --release`.
+release build, `cargo test --release`. `test_support::registers` does the same for the
+registers, where `secret_bytes::wipe_registers` is used.
 
-What these do not show: memcheck sees only code that valgrind can run, and valgrind
-(3.25) has no AVX-512, VAES or GFNI, so those kernels need another way, at least
-reading them. The search of the stack is about one build, by one compiler, for one
-processor.
+memcheck sees only code that valgrind can run, and valgrind (3.25) has no AVX-512, VAES
+or GFNI. For those kernels there is `test_support::trace`, which has the processor run
+the compiled code one instruction after the other and compares the way it takes, the
+addresses and the flags at conditional jumps for a few secrets: see
+`x25519-simd/tests/trace.rs`. x86-64 Linux.
+
+What these do not show: all of it is about one build, by one compiler, for one
+processor; and a trace sees only the secrets that it is given.
 
 ## Licence
 
