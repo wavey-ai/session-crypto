@@ -170,6 +170,7 @@ impl<const L: usize> Backend for Intervals<L> {
     const MATRIX_LANES: usize = L / 4;
     const REJECTION_LANES: usize = L / 4;
     const NOISE_LANES: usize = 8;
+    const NAME: &'static str = "intervals";
 
     fn separate<const W: usize>(self, _: &[[u64; W]; 25], _: &mut [[u8; BLOCK]; W]) {}
     fn ntt(self, p: &mut Poly) {

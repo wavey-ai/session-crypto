@@ -419,6 +419,7 @@ fn message(s: Avx512, v: &Poly, w: &Poly, to: &mut [u8; 32]) {
 
 super::backend!(
     Avx512,
+    "AVX-512",
     ["avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,popcnt"],
     [8, 4, 8, 8]
 );

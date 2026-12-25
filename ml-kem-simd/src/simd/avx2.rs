@@ -485,4 +485,4 @@ fn message(s: Avx2, v: &Poly, w: &Poly, to: &mut [u8; 32]) {
     }
 }
 
-super::backend!(Avx2, ["avx2,popcnt"], [4, 4, 4, 8]);
+super::backend!(Avx2, "AVX2", ["avx2,popcnt"], [4, 4, 4, 8]);

@@ -218,6 +218,12 @@ impl ExpandedEncapsulationKey {
     }
 }
 
+/// Which kernels this processor gets.
+fn kernels() -> &'static str {
+    use simd::Backend;
+    with_backend!(b => b.name())
+}
+
 fn with_random(
     ciphertext: &mut [u8; CIPHERTEXT_LEN],
     shared_secret: &mut [u8; SHARED_SECRET_LEN],

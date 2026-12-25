@@ -11,6 +11,12 @@ use crate::kem::{self, Public};
 use crate::{DecapsulationKey, EncapsulationKey, ExpandedEncapsulationKey};
 use crate::{CIPHERTEXT_LEN, SHARED_SECRET_LEN};
 
+/// Which kernels this processor gets: "AVX-512", "AVX2", "NEON" or "portable".
+#[must_use]
+pub fn kernels() -> &'static str {
+    crate::kernels()
+}
+
 /// `ML-KEM.Encaps_internal`.
 pub fn encapsulate(
     key: &EncapsulationKey,

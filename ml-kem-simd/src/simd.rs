@@ -12,12 +12,13 @@ use secret_bytes::Plain;
 /// else from functions of the module that uses it. Each becomes one function,
 /// compiled for a processor with the features. The numbers are the four constants.
 macro_rules! backend {
-    ($token:ty, [$($features:literal)?], [$key:literal, $matrix:literal, $rejection:literal, $noise:literal]) => {
+    ($token:ty, $name:literal, [$($features:literal)?], [$key:literal, $matrix:literal, $rejection:literal, $noise:literal]) => {
         impl Backend for $token {
             const KEY_LANES: usize = $key;
             const MATRIX_LANES: usize = $matrix;
             const REJECTION_LANES: usize = $rejection;
             const NOISE_LANES: usize = $noise;
+            const NAME: &'static str = $name;
             super::backend! { $token, [$($features)?],
                 ntt(p: &mut Poly) = kernels::ntt;
                 inverse_ntt(p: &mut Poly) = kernels::inverse_ntt;
@@ -212,6 +213,12 @@ pub(crate) trait Backend: Copy + Send + Sync + 'static {
     const REJECTION_LANES: usize;
     /// For seven inputs and no long hash, 7 or 8.
     const NOISE_LANES: usize;
+    /// For people.
+    const NAME: &'static str;
+
+    fn name(self) -> &'static str {
+        Self::NAME
+    }
 
     /// The first [`BLOCK`] bytes of each of `W` states of Keccak.
     fn separate<const W: usize>(self, words: &[[u64; W]; 25], to: &mut [[u8; BLOCK]; W]);

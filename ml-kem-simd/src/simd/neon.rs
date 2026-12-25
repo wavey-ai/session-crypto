@@ -418,4 +418,4 @@ fn message(s: Neon, v: &Poly, w: &Poly, to: &mut [u8; 32]) {
     }
 }
 
-super::backend!(Neon, ["neon"], [4, 4, 2, 8]);
+super::backend!(Neon, "NEON", ["neon"], [4, 4, 2, 8]);

@@ -22,15 +22,17 @@ trait ForEach {
 
 /// Does it, and prints which there were.
 fn for_each_backend(f: &impl ForEach) {
+    fn run<B: Backend>(f: &impl ForEach, b: B) {
+        println!("{}", B::NAME);
+        f.run(B::NAME, b);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if let Some(b) = crate::simd::avx512::Avx512::detect() {
-            println!("AVX-512");
-            f.run("AVX-512", b);
+            run(f, b);
         }
         if let Some(b) = crate::simd::avx2::Avx2::detect() {
-            println!("AVX2");
-            f.run("AVX2", b);
+            run(f, b);
         }
     }
     #[cfg(all(
@@ -39,11 +41,9 @@ fn for_each_backend(f: &impl ForEach) {
         target_endian = "little"
     ))]
     {
-        println!("NEON");
-        f.run("NEON", crate::simd::neon::Neon);
+        run(f, crate::simd::neon::Neon);
     }
-    println!("portable");
-    f.run("portable", crate::simd::portable::Portable);
+    run(f, crate::simd::portable::Portable);
 }
 
 /// The same numbers each time (xorshift64*).
