@@ -306,10 +306,29 @@ fn whole<const N: usize, const L: usize>(report: &mut Report) {
     }
 }
 
-/// The permutation by itself. What `xor` leaves is for the caller to wipe, as its
-/// documentation says, so the states are filled beforehand.
+/// The functions of a state by itself, each for all the lanes.
 fn state<const N: usize>(report: &mut Report) {
     let mut state = Box::new(State::<N>::new());
+    for (at, len) in [(0, 136), (3, 101), (0, 200)] {
+        report.nothing_left(&format!("State<{N}>::xor, {len} at {at}"), |s| {
+            state.clear();
+            (0..N).for_each(|j| state.xor(j, at, &s[j..j + len]));
+        });
+    }
+    report.nothing_left(&format!("State<{N}>::xor_last"), |s| {
+        state.clear();
+        (0..N).for_each(|j| state.xor_last::<136>(j, &s[7..77 + j], 0x1F));
+    });
+    let mut out = Box::new([[0; 136]; N]);
+    for (at, len) in [(0, 136), (5, 131)] {
+        report.nothing_left(&format!("State<{N}>::read, {len} at {at}"), |s| {
+            state.clear();
+            (0..N).for_each(|j| state.xor(j, 0, &s[j..j + 200]));
+            for (j, out) in out.iter_mut().enumerate() {
+                state.read(j, at, &mut out[..len]);
+            }
+        });
+    }
     report.nothing_left(&format!("State<{N}>::permute"), |s| {
         state.clear();
         for (w, s) in state.words_mut().iter_mut().zip(s.as_chunks::<8>().0) {

@@ -101,14 +101,11 @@ pub(crate) const ROUND_CONSTANTS: [u64; 24] = {
 ///
 /// # What is left on the stack
 ///
-/// [`permute`](Self::permute) wipes what it needed of the stack. The functions that
-/// copy bytes, [`xor`](Self::xor), [`xor_last`](Self::xor_last) and
-/// [`read`](Self::read), do not: they are compiled into the function that calls
-/// them, and where that runs out of registers, bytes of the message or of the output
-/// stay in its frame. The same goes for what a caller does with
-/// [`words`](Self::words). If they are secret, do all of it inside
-/// `secret_bytes::with_clean_stack`, with the `State` itself outside, as the other
-/// functions of this crate do.
+/// Nothing, by the functions that permute and that copy bytes: each wipes what it
+/// needed. What a caller does with [`words`](Self::words) and
+/// [`words_mut`](Self::words_mut) is compiled into the caller, and where that runs out
+/// of registers, words of the states stay in its frame. If they are secret, do that
+/// inside `secret_bytes::with_clean_stack`, with the `State` itself outside.
 #[repr(C, align(64))]
 pub struct State<const N: usize> {
     words: Secret<[[u64; N]; 25]>,
@@ -144,14 +141,15 @@ impl<const N: usize> State<N> {
         wipe(&mut *self.words);
     }
 
-    /// The states, word by word.
+    /// The states, word by word. See [above](Self#what-is-left-on-the-stack) for what
+    /// using them can leave on the stack.
     #[inline(always)]
     #[must_use]
     pub fn words(&self) -> &[[u64; N]; 25] {
         &self.words
     }
 
-    /// The states, word by word.
+    /// The states, word by word, as [`words`](Self::words).
     #[inline(always)]
     #[must_use]
     pub fn words_mut(&mut self) -> &mut [[u64; N]; 25] {
@@ -170,14 +168,21 @@ impl<const N: usize> State<N> {
         permute(&mut self.words);
     }
 
-    /// Adds `bytes` to state `j` from byte `at` on. Some of them may stay in the
-    /// caller's frame, see [above](Self#what-is-left-on-the-stack).
+    /// Adds `bytes` to state `j` from byte `at` on.
     ///
     /// # Panics
     ///
     /// If there is no such state, or if it does not have so many bytes.
     #[inline]
     pub fn xor(&mut self, j: usize, at: usize, bytes: &[u8]) {
+        assert!(j < N && at <= 200 && bytes.len() <= 200 - at);
+        copying::<1, _>(|| self.xor_here(j, at, bytes));
+    }
+
+    /// The same, without wiping the stack afterwards: for use inside [`permuting`] or
+    /// [`copying`].
+    #[inline]
+    pub(crate) fn xor_here(&mut self, j: usize, at: usize, bytes: &[u8]) {
         assert!(j < N && at <= 200 && bytes.len() <= 200 - at);
         let (mut i, shift) = (at / 8, at % 8 * 8);
         let first = if shift == 0 {
@@ -201,17 +206,19 @@ impl<const N: usize> State<N> {
     }
 
     /// Adds to state `j` a last block of a message, shorter than `RATE`, with the
-    /// padding: `domain` is `0x06` for SHA3 and `0x1F` for SHAKE. Some of it may stay
-    /// in the caller's frame, see [above](Self#what-is-left-on-the-stack).
+    /// padding: `domain` is `0x06` for SHA3 and `0x1F` for SHAKE.
     ///
     /// # Panics
     ///
     /// If there is no such state, or if the block is not shorter than `RATE`.
     #[inline]
     pub fn xor_last<const RATE: usize>(&mut self, j: usize, block: &[u8], domain: u8) {
-        assert!(block.len() < RATE);
-        self.xor(j, 0, block);
-        self.pad::<RATE>(j, block.len(), domain);
+        const { assert!(RATE % 8 == 0 && RATE < 200) };
+        assert!(j < N && block.len() < RATE);
+        copying::<1, _>(|| {
+            self.xor_here(j, 0, block);
+            self.pad::<RATE>(j, block.len(), domain);
+        });
     }
 
     /// The padding after `len` bytes in the last block.
@@ -222,14 +229,20 @@ impl<const N: usize> State<N> {
         self.words[RATE / 8 - 1][j] ^= 1 << 63;
     }
 
-    /// Copies bytes of state `j`, from byte `at` on, to `out`. Some of them may stay
-    /// in the caller's frame, see [above](Self#what-is-left-on-the-stack).
+    /// Copies bytes of state `j`, from byte `at` on, to `out`.
     ///
     /// # Panics
     ///
     /// If there is no such state, or if it does not have so many bytes.
     #[inline]
     pub fn read(&self, j: usize, at: usize, out: &mut [u8]) {
+        assert!(j < N && at <= 200 && out.len() <= 200 - at);
+        copying::<1, _>(|| self.read_here(j, at, out));
+    }
+
+    /// The same, for use inside [`permuting`] or [`copying`].
+    #[inline]
+    pub(crate) fn read_here(&self, j: usize, at: usize, out: &mut [u8]) {
         assert!(j < N && at <= 200 && out.len() <= 200 - at);
         let (mut i, shift) = (at / 8, at % 8 * 8);
         let first = if shift == 0 {

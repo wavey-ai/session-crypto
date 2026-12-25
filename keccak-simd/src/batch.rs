@@ -28,13 +28,13 @@ fn absorb_here<const RATE: usize, const N: usize>(
         while len - done >= RATE - used {
             let end = done + RATE - used;
             for (j, part) in parts.iter().enumerate() {
-                state.xor(j, used, &part[done..end]);
+                state.xor_here(j, used, &part[done..end]);
             }
             state.permute_here();
             (done, used) = (end, 0);
         }
         for (j, part) in parts.iter().enumerate() {
-            state.xor(j, used, &part[done..len]);
+            state.xor_here(j, used, &part[done..len]);
         }
         used += len - done;
     }
@@ -157,7 +157,8 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
                 }
             } else {
                 for (j, out) in out.iter_mut().enumerate() {
-                    self.state.read(j, self.used, &mut out[done..done + len]);
+                    self.state
+                        .read_here(j, self.used, &mut out[done..done + len]);
                 }
             }
             self.used += len;
@@ -190,7 +191,7 @@ fn hash<const RATE: usize, const N: usize, const L: usize, const LEN: usize>(
         absorb_here::<RATE, N>(&mut state, true, &inputs, &nothing, SHA3);
         state.permute_here();
         for (j, out) in out.iter_mut().enumerate() {
-            state.read(j, 0, *out);
+            state.read_here(j, 0, *out);
         }
     });
 }

@@ -38,12 +38,12 @@ impl<const RATE: usize> Sponge<RATE> {
     fn absorb_here(&mut self, mut bytes: &[u8]) {
         while bytes.len() >= RATE - self.used {
             let (block, rest) = bytes.split_at(RATE - self.used);
-            self.state.xor(0, self.used, block);
+            self.state.xor_here(0, self.used, block);
             self.state.permute_here();
             self.used = 0;
             bytes = rest;
         }
-        self.state.xor(0, self.used, bytes);
+        self.state.xor_here(0, self.used, bytes);
         self.used += bytes.len();
     }
 
@@ -73,7 +73,7 @@ impl<const RATE: usize> Sponge<RATE> {
             }
             let len = out.len().min(RATE - self.used);
             let (now, rest) = out.split_at_mut(len);
-            self.state.read(0, self.used, now);
+            self.state.read_here(0, self.used, now);
             self.used += len;
             out = rest;
         }
