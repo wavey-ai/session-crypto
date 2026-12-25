@@ -9,7 +9,7 @@
 
 #[cfg(target_arch = "x86_64")]
 use crate::accel;
-use crate::kernel::{Imp, Kernel, Store};
+use crate::kernel::{bit_lengths, Imp, Kernel, Nonce, Ops, Store};
 use crate::key::RawKey;
 use crate::self_test::{self, spec};
 
@@ -675,7 +675,7 @@ fn kernel_names_are_unique() {
 #[test]
 fn selection_prefers_the_first_usable_automatic_kernel() {
     let first = kernels().find(|k| k.is_automatic()).unwrap();
-    assert_eq!(Kernel::choose(Kernel::self_test).1, first);
+    assert_eq!(Kernel::first_sound(Kernel::all()).1, first);
     // Once to choose, once to look it up.
     assert_eq!((Kernel::selected(), Kernel::selected()), (first, first));
     #[cfg(target_arch = "x86_64")]
@@ -688,21 +688,79 @@ fn selection_prefers_the_first_usable_automatic_kernel() {
     );
 }
 
+/// The way that `Kernel::selected` takes, with kernels that make mistakes.
 #[test]
 fn selection_skips_a_kernel_that_fails_its_self_test() {
-    let candidates: Vec<Kernel> = kernels().filter(|k| k.is_automatic()).collect();
-    // Fail the first n kernels: the next one is chosen, and its index is the
-    // one that finds it again.
-    for n in 0..candidates.len() {
-        let usable = |k: Kernel| k.is_supported() && !candidates[..n].contains(&k);
-        let (index, chosen) = Kernel::choose(usable);
-        assert_eq!(chosen, candidates[n]);
-        assert_eq!(Kernel::all().nth(index), Some(chosen));
+    let good = Kernel::PORTABLE;
+    for wrong in [careless::kernel::<{ careless::HALF_TAG }>, wrong_tag] {
+        let bad = wrong(true, true);
+        assert!(bad.is_automatic() && !bad.self_test());
+        assert_eq!(Kernel::first_sound([good, bad].into_iter()), (0, good));
+        assert_eq!(Kernel::first_sound([bad, good].into_iter()), (1, good));
+        assert_eq!(
+            Kernel::first_sound([bad, wrong(true, true), good].into_iter()),
+            (2, good)
+        );
     }
-    // Everything fails: still portable.
-    let (index, chosen) = Kernel::choose(|_| false);
-    assert_eq!(chosen, Kernel::PORTABLE);
+    // Not one that is right and only used if asked for, nor one that this CPU does
+    // not have.
+    let sound = careless::kernel::<{ careless::NONE }>;
+    assert!(sound(true, true).self_test());
+    let table = [sound(false, true), sound(true, false), good];
+    assert_eq!(Kernel::first_sound(table.into_iter()), (2, good));
+    // The index is the one that finds the kernel again.
+    let (index, chosen) = Kernel::first_sound(Kernel::all());
     assert_eq!(Kernel::all().nth(index), Some(chosen));
+}
+
+/// If even the portable kernel computes something else, there is no kernel: not
+/// one that is known to be wrong.
+#[test]
+#[should_panic(expected = "no implementation of AES-GCM passes its self-test")]
+fn selection_fails_closed() {
+    let table = [
+        wrong_tag(true, true),
+        careless::kernel::<{ careless::BLIND }>(true, true),
+    ];
+    let _ = Kernel::first_sound(table.into_iter());
+}
+
+/// `portable`, but for one bit of the tag of a sealed message.
+fn wrong_tag(automatic: bool, supported: bool) -> Kernel {
+    /// # Safety
+    ///
+    /// As `Ops::seal`; `store` is that of a `portable` key.
+    unsafe fn seal(
+        store: &Store,
+        nonce: Nonce,
+        aad: &[u8],
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+    ) -> [u8; 16] {
+        // SAFETY: the caller's contract.
+        let mut tag = unsafe { (Kernel::PORTABLE.ops().seal)(store, nonce, aad, src, dst, len) };
+        tag[7] ^= 1;
+        tag
+    }
+    made_up(
+        automatic,
+        supported,
+        Ops {
+            seal,
+            ..*Kernel::PORTABLE.ops()
+        },
+    )
+}
+
+/// A kernel of the tests' own.
+fn made_up(automatic: bool, supported: bool, ops: Ops) -> Kernel {
+    Kernel::made_up(Box::leak(Box::new(Imp {
+        name: "made up",
+        automatic: if automatic { || true } else { || false },
+        supported: if supported { || true } else { || false },
+        ops,
+    })))
 }
 
 /// The pinned self-test checksum is what the reference computes. (The crate
@@ -888,14 +946,13 @@ fn self_test_covers_every_route_of_the_512_bit_kernel() {
 /// message that is not authentic.
 mod careless {
     use super::*;
-    use crate::kernel::{Nonce, Ops};
 
-    const NONE: u8 = 0;
+    pub(super) const NONE: u8 = 0;
     /// Compares only the first half of the tag.
-    const HALF_TAG: u8 = 1;
+    pub(super) const HALF_TAG: u8 = 1;
     const ACCEPTS_ALL: u8 = 2;
     /// Does not see a change of one bit in the middle of the ciphertext.
-    const BLIND: u8 = 3;
+    pub(super) const BLIND: u8 = 3;
     /// Leaves the plaintext in the buffer of a refused in-place open.
     const KEPT_IN_PLACE: u8 = 4;
     /// Leaves the plaintext in the output of a refused open.
@@ -955,17 +1012,16 @@ mod careless {
         ok
     }
 
+    pub(super) fn kernel<const MISTAKE: u8>(automatic: bool, supported: bool) -> Kernel {
+        let ops = Ops {
+            open: open::<MISTAKE>,
+            ..*Kernel::PORTABLE.ops()
+        };
+        made_up(automatic, supported, ops)
+    }
+
     fn passes<const MISTAKE: u8>() -> bool {
-        let imp = Box::leak(Box::new(Imp {
-            name: "careless",
-            automatic: || false,
-            supported: || true,
-            ops: Ops {
-                open: open::<MISTAKE>,
-                ..*Kernel::PORTABLE.ops()
-            },
-        }));
-        Kernel::made_up(imp).self_test()
+        kernel::<MISTAKE>(false, true).self_test()
     }
 
     #[test]
@@ -1394,6 +1450,45 @@ fn plaintext_limit_keeps_the_counter_from_wrapping() {
     assert_eq!(last_counter, u64::from(u32::MAX));
 }
 
+/// The limits themselves are allowed, and one more is not.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn inputs_up_to_the_limits_are_accepted() {
+    use crate::key::within_limits;
+    let (aad, len) = (
+        crate::MAX_AAD_LEN as usize,
+        crate::MAX_PLAINTEXT_LEN as usize,
+    );
+    // SP 800-38D: 2^39 - 256 and 2^64 - 1 bits.
+    assert_eq!(len as u64 * 8, (1 << 39) - 256);
+    assert_eq!(aad as u64, u64::MAX / 8);
+    assert!(within_limits(0, 0) && within_limits(aad, len));
+    assert!(within_limits(0, len - 1) && within_limits(aad - 1, 0));
+    assert!(!within_limits(0, len + 1) && !within_limits(aad + 1, 0));
+}
+
+/// The lengths in GCM's last block have 64 bits, and matter to messages of 2^29
+/// bytes and more: too long to make one here. (An ignored test in
+/// `tests/openssl.rs` does.)
+#[test]
+fn lengths_are_counted_in_64_bits() {
+    assert_eq!(bit_lengths(0, 0), (0, 0));
+    assert_eq!(bit_lengths(24, 1316), (192, 10528));
+    assert_eq!(bit_lengths(1 << 29, 3 << 29), (1 << 32, 3 << 32));
+    #[cfg(target_pointer_width = "64")]
+    {
+        let (aad, len) = (crate::MAX_AAD_LEN, crate::MAX_PLAINTEXT_LEN);
+        assert_eq!(
+            bit_lengths(1 << 32, (1 << 32) + 5),
+            (1 << 35, (1 << 35) + 40)
+        );
+        assert_eq!(
+            bit_lengths(aad as usize, len as usize),
+            (u64::MAX - 7, (1 << 39) - 256)
+        );
+    }
+}
+
 /// Longer inputs are refused before a byte of them is touched. (The pointers
 /// are not valid for so much; that is the point.)
 #[cfg(target_pointer_width = "64")]
@@ -1442,10 +1537,7 @@ fn check_counters(targets: impl Iterator<Item = Target>, eight_counts: &[u64]) {
         for &eights in eight_counts {
             for singles in 0..8usize {
                 let blocks = counter_blocks_after(&nonce, singles as u64 + 8 * eights);
-                let Some((got, want)) = key.keystream(nonce, singles, eights, blocks) else {
-                    assert_eq!(t.kernel, Kernel::PORTABLE);
-                    continue;
-                };
+                let (got, want) = key.keystream(nonce, singles, eights, blocks);
                 assert!(got.len() >= 24, "two chunks and the short batches");
                 assert_eq!(got, want, "{t} singles={singles} eights={eights}");
             }
@@ -1485,9 +1577,8 @@ fn counter_blocks_carry_between_bytes() {
 /// The same at 2^32 blocks: the counter wraps to zero and the nonce does not
 /// change. No input can get here (the length limit stops two blocks short);
 /// this pins what the generators would do. About half a billion generator
-/// steps per case, hence ignored by default.
+/// steps per case, which take some seconds for all.
 #[test]
-#[ignore = "slow: cargo test --release --lib counter_blocks_wrap -- --ignored"]
 fn counter_blocks_wrap_modulo_2_pow_32() {
     // The generators do not depend on the key size.
     let targets = targets().filter(|t| t.key_len == 32);
@@ -1586,15 +1677,21 @@ fn a_key_is_built_over_anything() {
 /// the block and the borrow it was made through:
 ///
 /// ```text
-/// RUSTFLAGS="-C target-feature=+ssse3,+sse4.1,+aes,+pclmulqdq,+avx,+avx2,+vaes,+vpclmulqdq" \
-///     cargo miri test --lib every_route
+/// RUSTFLAGS="-C target-feature=+ssse3,+sse4.1,+aes,+pclmulqdq,+avx,+avx2,+bmi2,+vaes,+vpclmulqdq,\
+/// +avx512f,+avx512bw,+avx512vl" \
+///     cargo miri test -p aes-gcm-simd --lib every_route
+/// cargo miri test -p aes-gcm-simd --lib every_route --target s390x-unknown-linux-gnu
 /// ```
+///
+/// The first is for all kernels of x86-64, `portable` included, the second for
+/// `portable` on a processor with the other byte order. Miri has no `asm!`, so the
+/// pins are left out there, and none of NEON's AES instructions.
 #[test]
 fn every_route_on_exact_allocations() {
     let lens = [
         0, 1, 3, 5, 8, 15, 16, 17, 40, 64, 65, 100, 128, 143, 256, 257, 400, 600,
     ];
-    for t in targets().filter(|t| t.kernel != Kernel::PORTABLE) {
+    for t in targets() {
         let mut rng = t.rng(0x5EED_0009);
         let (key, oracle) = t.random_key(&mut rng);
         for (n, len) in lens.into_iter().enumerate() {
@@ -1631,13 +1728,16 @@ fn every_route_on_exact_allocations() {
 
 /// Buffers that end, or begin, exactly at an inaccessible page: a load or a
 /// store one byte outside the slice it was given faults.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    target_pointer_width = "64"
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod guard {
     use super::*;
     use std::ffi::c_void;
+
+    /// `off_t`.
+    #[cfg(all(target_env = "gnu", target_pointer_width = "32"))]
+    type Offset = i32;
+    #[cfg(not(all(target_env = "gnu", target_pointer_width = "32")))]
+    type Offset = i64;
 
     extern "C" {
         fn mmap(
@@ -1646,7 +1746,7 @@ mod guard {
             prot: i32,
             flags: i32,
             fd: i32,
-            off: i64,
+            off: Offset,
         ) -> *mut c_void;
         fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
         fn munmap(addr: *mut c_void, len: usize) -> i32;
@@ -1714,6 +1814,16 @@ mod guard {
             unsafe { std::slice::from_raw_parts_mut(self.base.add(SPAN), len) }
         }
 
+        /// Makes the accessible bytes read-only: a write to them, even of what is
+        /// there, is a segmentation fault from now on.
+        pub(super) fn read_only(self) -> ReadOnly {
+            // SAFETY: the middle span of this mapping, of which nobody has a
+            // reference: `self` is taken by value.
+            let done = unsafe { mprotect(self.base.add(SPAN).cast(), SPAN, PROT_READ) };
+            assert_eq!(done, 0, "mprotect failed");
+            ReadOnly(self)
+        }
+
         /// Whether the kernel refuses to read one byte at `offset` into the
         /// mapping: `write(2)` to a pipe reports `EFAULT` instead of raising
         /// a signal, so the guard can be probed without crashing the test.
@@ -1729,6 +1839,17 @@ mod guard {
                 close(fds[1]);
                 n != 1
             }
+        }
+    }
+
+    pub(super) struct ReadOnly(Guarded);
+
+    impl ReadOnly {
+        /// The last `len` bytes. Reading is all that they are good for.
+        pub(super) fn tail(&self, len: usize) -> *mut u8 {
+            assert!(len <= SPAN);
+            // SAFETY: inside of the mapping.
+            unsafe { self.0.base.add(2 * SPAN - len) }
         }
     }
 
@@ -1751,6 +1872,42 @@ mod guard {
         assert!(!g.unreadable(SPAN));
         assert!(!g.unreadable(2 * SPAN - 1));
         assert!(g.unreadable(2 * SPAN));
+    }
+
+    /// `portable` verifies before it decrypts: it opens a forgery in memory that it
+    /// cannot write to, and neither this way nor into another buffer does it get
+    /// as far as the function that writes a plaintext.
+    #[test]
+    fn portable_writes_nothing_before_the_tag_is_verified() {
+        let t = Target {
+            kernel: Kernel::PORTABLE,
+            key_len: 32,
+        };
+        let mut rng = t.rng(0x5EED_000A);
+        let (key, oracle) = t.random_key(&mut rng);
+        let decrypted = || crate::soft::tests::CTR_CALLS.with(std::cell::Cell::get);
+        for len in [1usize, 15, 16, 17, 112, 113, 128, 300, 1316] {
+            let (aad, plain, nonce) = (rng.vec(24), rng.vec(len), rng.bytes::<12>());
+            let (cipher, tag) = oracle.seal(nonce, &aad, &plain);
+            let mut memory = Guarded::new();
+            memory.tail(len).copy_from_slice(&cipher);
+            let memory = memory.read_only();
+            let p = memory.tail(len);
+            let mut bad_tag = tag;
+            bad_tag[len % 16] ^= 1;
+
+            let before = decrypted();
+            // SAFETY: `p` can be read for `len` bytes. It cannot be written to, as
+            // the contract asks: that a forgery is refused without a write is what
+            // is tested here.
+            assert!(!unsafe { key.open_raw(nonce, &aad, p, p, len, &bad_tag) });
+            let mut out = vec![0xA5; len];
+            assert!(!key.open(nonce, &aad, &cipher, &mut out, &bad_tag));
+            assert!(out.iter().all(|b| *b == 0));
+            assert_eq!(decrypted(), before, "len={len}");
+            assert!(key.open(nonce, &aad, &cipher, &mut out, &tag));
+            assert_eq!((out, decrypted()), (plain, before + 1));
+        }
     }
 
     /// Seal and open, both call shapes, genuine and forged, with the source,

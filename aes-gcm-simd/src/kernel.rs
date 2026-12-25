@@ -21,6 +21,13 @@ pub(crate) fn nonce_words(n: [u8; 12]) -> Nonce {
     )
 }
 
+/// The lengths in bits, of which GCM's last block is made (SP 800-38D §7.1, step
+/// 5): 64 bits each. Every kernel takes them from here.
+#[inline(always)]
+pub(crate) fn bit_lengths(aad_len: usize, len: usize) -> (u64, u64) {
+    ((aad_len as u64) * 8, (len as u64) * 8)
+}
+
 /// The key material of one key. Which field is initialised depends on the
 /// [`Ops`] that set it up. Every field is plain data that owns nothing, and all
 /// zeroes is a value of each.
@@ -33,7 +40,10 @@ pub(crate) union Store {
             target_endian = "little",
             target_feature = "neon"
         ),
-        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        ),
     ))]
     pub(crate) fast: crate::accel::KeyData,
     pub(crate) soft: soft::KeyData,
@@ -61,8 +71,7 @@ pub(crate) struct Ops {
     pub(crate) open: unsafe fn(&Store, Nonce, &[u8], *const u8, *mut u8, usize, &[u8; 16]) -> bool,
     /// Test support, see `gcm::keystream`.
     #[cfg(test)]
-    pub(crate) keystream:
-        Option<unsafe fn(&Store, Nonce, usize, u64, &mut Vec<[u8; 16]>) -> Vec<[u8; 16]>>,
+    pub(crate) keystream: unsafe fn(&Store, Nonce, usize, u64, &mut Vec<[u8; 16]>) -> Vec<[u8; 16]>,
 }
 
 /// What a [`Kernel`] points to.
@@ -81,7 +90,10 @@ pub(crate) struct Imp {
         target_endian = "little",
         target_feature = "neon"
     ),
-    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ),
 ))]
 use crate::accel::KERNELS;
 #[cfg(not(any(
@@ -90,7 +102,10 @@ use crate::accel::KERNELS;
         target_endian = "little",
         target_feature = "neon"
     ),
-    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ),
 )))]
 static KERNELS: [&Imp; 0] = [];
 
@@ -102,8 +117,8 @@ static KERNELS: [&Imp; 0] = [];
 /// | `vaes-vpclmulqdq-avx512` | x86_64  | AVX-512F/BW/VL, VAES, VPCLMULQDQ, BMI2 (AMD from Zen 4, Intel servers from Ice Lake) | on Zen 5 |
 /// | `vaes-vpclmulqdq-avx2`   | x86_64  | AVX2, VAES, VPCLMULQDQ (AMD from Zen 3, Intel from Ice Lake) | yes |
 /// | `vaes-avx2`              | x86_64  | AVX2, VAES, PCLMULQDQ                | yes       |
-/// | `aesni-avx`              | x86_64  | AES-NI, PCLMULQDQ, AVX               | yes       |
-/// | `aesni`                  | x86_64  | AES-NI, PCLMULQDQ, SSSE3, SSE4.1     | yes       |
+/// | `aesni-avx`              | x86_64, x86 | AES-NI, PCLMULQDQ, AVX               | yes       |
+/// | `aesni`                  | x86_64, x86 | AES-NI, PCLMULQDQ, SSSE3, SSE4.1     | yes       |
 /// | `neon-aes`               | aarch64 | NEON, AES, PMULL                     | yes       |
 /// | `neon-aes-eor3`          | aarch64 | NEON, AES, PMULL, SHA3 (for `EOR3`)  | no        |
 /// | `portable`               | any     | none: bitsliced AES, GHASH with integer multiplications | yes, last |
@@ -161,6 +176,12 @@ impl Kernel {
     /// supports and that passes [`Kernel::self_test`]. A kernel that computes
     /// anything but the expected bytes is therefore never used unless it is
     /// asked for by name.
+    ///
+    /// # Panics
+    ///
+    /// If no kernel passes, [`Kernel::PORTABLE`] neither. Then the compiler, the
+    /// processor or an emulator has made a mistake, and there is nothing to
+    /// encrypt with.
     #[must_use]
     pub fn selected() -> Kernel {
         // Two threads may both find nothing here; both compute the same.
@@ -173,18 +194,23 @@ impl Kernel {
 
     #[cold]
     fn select() -> Kernel {
-        let (index, kernel) = Self::choose(|k| k.self_test());
+        let (index, kernel) = Self::first_sound(Self::all());
         SELECTED.store(index as u8 + 1, Ordering::Relaxed);
         kernel
     }
 
-    /// The first automatic kernel that is `usable`, and its index. The check
-    /// is a parameter so that the tests can fail kernels on purpose.
-    pub(crate) fn choose(usable: impl Fn(Kernel) -> bool) -> (usize, Kernel) {
-        Self::all()
+    /// The first of `kernels` that is automatic here and passes its self-test, and
+    /// its index. The kernels are a parameter so that the tests can put one there
+    /// that makes mistakes.
+    ///
+    /// # Panics
+    ///
+    /// If there is none.
+    pub(crate) fn first_sound(kernels: impl Iterator<Item = Kernel>) -> (usize, Kernel) {
+        kernels
             .enumerate()
-            .find(|(_, k)| k.is_automatic() && usable(*k))
-            .unwrap_or((KERNELS.len(), Kernel::PORTABLE))
+            .find(|(_, k)| k.is_automatic() && k.self_test())
+            .expect("no implementation of AES-GCM passes its self-test on this machine")
     }
 
     /// A kernel that is in no table, for a test to make mistakes with.

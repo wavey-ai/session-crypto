@@ -5,12 +5,13 @@
 //! `cargo run -p aes-gcm-simd --example packets`
 
 use aes_gcm_simd::{Aes256Gcm, NONCE_LEN, TAG_LEN};
+use std::pin::Pin;
 
 const HEADER: usize = 8;
 
 /// The sending side. It owns the counter, so it cannot use a nonce twice.
 struct Sender {
-    key: Box<Aes256Gcm>,
+    key: Pin<Box<Aes256Gcm>>,
     next: u64,
 }
 
@@ -30,7 +31,7 @@ impl Sender {
 }
 
 struct Receiver {
-    key: Box<Aes256Gcm>,
+    key: Pin<Box<Aes256Gcm>>,
     /// GCM does not notice a datagram that arrives twice; this does. (A real
     /// receiver keeps a window, to accept packets that arrive out of order.)
     next: u64,

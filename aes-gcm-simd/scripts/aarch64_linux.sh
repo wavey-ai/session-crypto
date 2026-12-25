@@ -54,10 +54,12 @@ start profile fat-1-unit "" LTO=fat CODEGEN_UNITS=1
 start profile no-lto "" LTO=false
 start profile no-lto-1-unit "" LTO=false CODEGEN_UNITS=1
 start profile opt-2 "" OPT_LEVEL=2
+start profile opt-2-fat "" OPT_LEVEL=2 LTO=fat
 start profile opt-2-fat-1-unit "" OPT_LEVEL=2 LTO=fat CODEGEN_UNITS=1
 start profile opt-2-no-lto "" OPT_LEVEL=2 LTO=false
 start residue neoverse-n1 -Ctarget-cpu=neoverse-n1
 start residue neoverse-v2 -Ctarget-cpu=neoverse-v2
+start profile neoverse-v2-opt-2 -Ctarget-cpu=neoverse-v2 OPT_LEVEL=2 LTO=fat
 start residue apple-m1 -Ctarget-cpu=apple-m1
 bad=0
 for i in "${!ids[@]}"; do

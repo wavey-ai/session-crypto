@@ -2,6 +2,7 @@
 
 use aes_gcm_simd::{Aes256Gcm, Kernel, OpenError, NONCE_LEN};
 use std::mem::MaybeUninit;
+use std::pin::Pin;
 
 const NONCE: [u8; NONCE_LEN] = [9; NONCE_LEN];
 const AAD: &[u8] = b"header";
@@ -170,6 +171,40 @@ fn types_are_what_a_server_needs() {
     error(OpenError);
 }
 
+/// Whether a type is `Unpin`: the method of the reference is only found where the
+/// trait has none.
+trait Movable {
+    fn movable(&self) -> bool;
+}
+struct Probe<T>(std::marker::PhantomData<T>);
+impl<T: Unpin> Probe<T> {
+    fn movable(&self) -> bool {
+        true
+    }
+}
+impl<T> Movable for Probe<T> {
+    fn movable(&self) -> bool {
+        false
+    }
+}
+
+/// Safe code has no way to a key by value or to a `&mut` of one, which is what it
+/// would take to move it and leave its bytes behind. (That such code does not
+/// compile is for the documentation tests of `Aes256Gcm` to show.)
+#[test]
+fn a_key_stays_where_it_was_built() {
+    assert!(!Probe::<Aes256Gcm>(std::marker::PhantomData).movable());
+    assert!(Probe::<Kernel>(std::marker::PhantomData).movable());
+    let _: Pin<Box<Aes256Gcm>> = Aes256Gcm::new(&[1; 32]);
+    let _: Option<Pin<Box<Aes256Gcm>>> = Aes256Gcm::with_kernel(Kernel::PORTABLE, &[1; 32]);
+    let mut slot = MaybeUninit::<Aes256Gcm>::uninit();
+    let made: Option<Pin<&mut Aes256Gcm>> =
+        Aes256Gcm::new_in(&mut slot, Kernel::PORTABLE, &[1; 32]);
+    assert!(made.is_some());
+    // SAFETY: `new_in` made a key there.
+    unsafe { slot.assume_init_drop() };
+}
+
 #[test]
 fn kernels_can_be_listed_and_named() {
     let selected = Kernel::selected();
@@ -196,7 +231,7 @@ fn a_key_built_in_place_works_and_is_wiped() {
     assert_eq!(boxed.seal_in_place(NONCE, AAD, &mut other), tag);
     assert_eq!(buf, other);
     // SAFETY: `new_in` made a key there.
-    let key = unsafe { slot.assume_init() };
+    let key = Box::into_pin(unsafe { slot.assume_init() });
     key.open_in_place(NONCE, AAD, &mut buf, &tag).unwrap();
     assert_eq!(buf, message(100));
 }

@@ -61,11 +61,19 @@
 //! from where they are used, joins two loads of one address, reorders the steps,
 //! and then has more in its hands than there are registers.
 //!
+//! (On 32-bit x86 there are eight vector registers and not sixteen, too few for
+//! the eight AES states alone. There the stack is overwritten after each call:
+//! `CLEANED` in `mod.rs`.)
+//!
 //! [`Backend::x_pin`] and [`fresh`] leave it no such choice. Each is an `asm!`
 //! block without an instruction: it tells the compiler that a value has to be in
 //! a register here, and that memory, the key's too, may have changed. The code
 //! between two of them needs fewer registers than there are. That costs nothing
 //! and saves what the stack traffic cost.
+//!
+//! Plaintext may not go there either, which nobody but the caller has. It is
+//! loaded as late as the last AES round (`chunk_crypt` in `aarch64.rs`), or else
+//! right before a batch of so few blocks that all of it stays in registers.
 //!
 //! What is still put there is public: the counter, the length block, ciphertext
 //! on its way through an open, lengths and addresses. All of it is in pieces of
@@ -82,10 +90,12 @@
 //!   that the workspace allows;
 //! * `scripts/aarch64_linux.sh`, with the pinned compiler.
 //!
-//! They have `opt-level` 3 and 2; and thin LTO, full LTO and none, each with one
-//! codegen unit and with Cargo's 16. It does **not** hold at `opt-level` 1 or
-//! `"s"`, nor with `lto = "off"` and more than one codegen unit. (`lto = false`
-//! is something else: the units of one crate still get thin LTO.) And built for
+//! They try `opt-level` 3 and 2 with thin LTO, full LTO and none, with one codegen
+//! unit and with Cargo's 16, and several target CPUs; not every combination of
+//! those, but the ones that are in their lists. It does **not** hold at
+//! `opt-level` 1, `"s"` or `"z"`, nor with `lto = "off"` and more than one codegen
+//! unit. (`lto = false` is something else: the units of one crate still get thin
+//! LTO.) And built for
 //! `znver3`, which cannot run it, the AVX-512 open moves 64 bytes of the
 //! received ciphertext over the stack: no secret, but they can lie across two
 //! pages. About any other build only the test can tell. Run both scripts when
@@ -102,13 +112,17 @@
 //! multiplications by the constant `0xC2 << 56`, so the table holds
 //! `phi(H^k) * y` and `reduce(clmul(phi(a), phi(H^k) * y)) = phi(a * H^k)`.
 
-use crate::kernel::Nonce;
+use crate::kernel::{bit_lengths, Nonce};
 
 /// AES-256: 14 rounds, 15 round keys.
 const ROUND_KEYS: usize = 15;
 
 /// Powers of `H` in a key's table: one per block of the widest chunk.
-pub(super) const POWERS: usize = if cfg!(target_arch = "x86_64") { 16 } else { 8 };
+pub(super) const POWERS: usize = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+    16
+} else {
+    8
+};
 
 /// The step between a 256-byte chunk and the tail.
 const HALF: usize = 128;
@@ -127,7 +141,7 @@ static MASK: [u8; 32] = [
 /// zeroes is a valid value (of no use as a key).
 ///
 /// The tables come first so that they start at the struct's alignment.
-#[cfg_attr(target_arch = "x86_64", repr(C, align(32)))]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), repr(C, align(32)))]
 #[cfg_attr(target_arch = "aarch64", repr(C, align(16)))]
 #[derive(Clone, Copy)]
 pub(crate) struct KeyData {
@@ -141,13 +155,13 @@ pub(crate) struct KeyData {
     pub(super) hsw: [[u64; 2]; POWERS],
     /// The two limbs of each entry XORed together, for Karatsuba's middle
     /// product (x86 only; the order is `x86::hx_index`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     pub(super) hx: [u64; POWERS],
     /// Round keys 0..=14 in FIPS 197 byte order.
     pub(super) rk: [[u8; 16]; ROUND_KEYS],
     /// `[POLY, 0]`, which is no secret (x86 only, see `x86::poly`). This would
     /// be padding otherwise.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     pub(super) poly: [u64; 2],
 }
 
@@ -273,8 +287,9 @@ pub(super) unsafe trait Backend {
     unsafe fn chunk_ghash(k: &KeyData, y: Self::X, held: Self::Held) -> Self::X;
     /// `chunk_ghash` of `held` and `chunk_crypt` from `src` to `dst` side by
     /// side. Everything is read before anything is written, so `held` may be
-    /// the chunk at `src`, and `src` may be `dst`.
-    unsafe fn chunk_crypt_ghash(
+    /// the chunk at `src`, and `src` may be `dst`. `OPEN` says that `held` is the
+    /// chunk at `src`.
+    unsafe fn chunk_crypt_ghash<const OPEN: bool>(
         k: &KeyData,
         c: &mut Self::Ctr,
         y: Self::X,
@@ -361,7 +376,7 @@ pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
         store(&mut k.rk[r], &w[new..new + 4]);
     }
     secret_bytes::wipe(&mut w);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         k.poly = [POLY, 0];
     }
@@ -618,6 +633,9 @@ unsafe fn ctr_xor<B: Backend>(
 )]
 #[inline(always)]
 pub(super) fn fresh(k: &KeyData) -> &KeyData {
+    if cfg!(miri) {
+        return k; // Miri has no `asm!`, not even an empty one.
+    }
     let mut p: *const KeyData = k;
     // SAFETY: there is no instruction in it: `p` goes in and comes out in the
     // same register.
@@ -629,8 +647,12 @@ pub(super) fn fresh(k: &KeyData) -> &KeyData {
 
 /// The same nonce, for the same reason: the compiler finds that a vector is made
 /// of it a second time, and otherwise keeps the first, on the stack.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn fresh_nonce(nonce: Nonce) -> Nonce {
+    if cfg!(miri) {
+        return nonce;
+    }
     let (mut low, mut high) = (nonce.0, u64::from(nonce.1));
     // SAFETY: as in `fresh`.
     unsafe {
@@ -647,13 +669,16 @@ fn fresh_nonce(nonce: Nonce) -> Nonce {
 /// The same for a counter. In a loop that needs all registers it lives in
 /// memory, in 16 bytes: the compiler would do that too, but with the 32-byte
 /// register that it has made of it.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[expect(
     clippy::pointers_in_nomem_asm_block,
     reason = "nothing is loaded through it there"
 )]
 #[inline(always)]
 pub(super) fn in_memory<T>(x: &mut T) -> &mut T {
+    if cfg!(miri) {
+        return x;
+    }
     let mut p: *mut T = x;
     // SAFETY: as in `fresh`.
     unsafe {
@@ -758,6 +783,28 @@ impl<'a, B: Backend, const N: usize, const END: bool> GroupHash<'a, B, N, END> {
             }
         }
     }
+
+    /// All steps, of a group of at most four blocks and the last one.
+    ///
+    /// Written out: if the compiler leaves a loop here, as it does at `opt-level`
+    /// 2 with full LTO, then `text` is an array on the stack, and next to it in
+    /// the caller's array the block that masks the tag.
+    ///
+    /// # Safety
+    ///
+    /// As `step`.
+    #[inline(always)]
+    unsafe fn all(&mut self, text: &[B::X]) {
+        const { assert!(Self::STEPS <= 6) };
+        macro_rules! steps {
+            ($($i:literal)*) => {$( self.step(text, $i); )*};
+        }
+        // SAFETY: the caller's contract; the steps in their order, and past the
+        // last there is nothing to do.
+        unsafe {
+            steps!(0 1 2 3 4 5);
+        }
+    }
 }
 
 /// A [`GroupHash`] between the AES rounds, if `OPEN`: the input can be hashed
@@ -807,9 +854,7 @@ unsafe fn four_blocks<B: Backend, const OPEN: bool>(
         let out = B::x_aes_xor::<4>(k, &ctrs, &data, 4, &mut of_input);
         store_four::<B>(dst, &out);
         if !OPEN {
-            for i in 0..GroupHash::<B, 4, false>::STEPS {
-                hash.step(&out, i);
-            }
+            hash.all(&out);
         }
         hash.sum
     }
@@ -881,9 +926,7 @@ unsafe fn last_blocks<B: Backend, const N: usize, const OPEN: bool>(
                 // padded when it was loaded.)
                 out[N] = B::x_and(out[N], B::x_load(MASK.as_ptr().add(16 - last)));
             }
-            for i in 0..GroupHash::<B, N, true>::STEPS {
-                hash.step(&out[1..], i);
-            }
+            hash.all(&out[1..]);
             return B::x_xor(hash.sum, mac);
         }
         B::x_xor(hash.sum, out[0])
@@ -971,7 +1014,7 @@ pub(super) unsafe fn seal<B: Backend>(
             dst = dst.add(B::CHUNK);
             rem -= B::CHUNK;
             while rem >= B::CHUNK {
-                (y, held) = B::chunk_crypt_ghash(k, &mut c, y, held, src, dst);
+                (y, held) = B::chunk_crypt_ghash::<false>(k, &mut c, y, held, src, dst);
                 src = src.add(B::CHUNK);
                 dst = dst.add(B::CHUNK);
                 rem -= B::CHUNK;
@@ -986,7 +1029,8 @@ pub(super) unsafe fn seal<B: Backend>(
             rem -= HALF;
         }
 
-        let lengths = B::x_from_limbs((aad.len() as u64) * 8, (len as u64) * 8);
+        let (aad_bits, bits) = bit_lengths(aad.len(), len);
+        let lengths = B::x_from_limbs(aad_bits, bits);
         let t = tail::<B, false>(k, &mut ctr, j0, y, lengths, src, dst, rem);
         B::x_store(tag.as_mut_ptr(), t);
     }
@@ -1035,7 +1079,7 @@ pub(super) unsafe fn open<B: Backend>(
             // As in `seal`.
             let mut c = ctr;
             while rem >= B::CHUNK {
-                (y, _) = B::chunk_crypt_ghash(k, &mut c, y, B::chunk_hold(s), s, d);
+                (y, _) = B::chunk_crypt_ghash::<true>(k, &mut c, y, B::chunk_hold(s), s, d);
                 s = s.add(B::CHUNK);
                 d = d.add(B::CHUNK);
                 rem -= B::CHUNK;
@@ -1049,7 +1093,8 @@ pub(super) unsafe fn open<B: Backend>(
             rem -= HALF;
         }
 
-        let lengths = B::x_from_limbs((aad.len() as u64) * 8, (len as u64) * 8);
+        let (aad_bits, bits) = bit_lengths(aad.len(), len);
+        let lengths = B::x_from_limbs(aad_bits, bits);
         let t = tail::<B, true>(k, &mut ctr, j0, y, lengths, s, d, rem);
         B::x_store(expected.as_mut_ptr(), t);
         conclude_open::<B>(k, nonce, src, dst, len, &expected, tag)
@@ -1089,11 +1134,8 @@ pub(super) unsafe fn conclude_open<B: Backend>(
             // the AVX-512 kernel to need that; on AArch64 it would cost three
             // instructions a chunk.
             let k = fresh(k);
-            let nonce = if cfg!(target_arch = "x86_64") {
-                fresh_nonce(nonce)
-            } else {
-                nonce
-            };
+            #[cfg(target_arch = "x86_64")]
+            let nonce = fresh_nonce(nonce);
             let mut ctr = B::ctr_init(nonce);
             let _ = B::x_ctrs::<1>(&mut ctr);
             ctr_xor::<B>(k, &mut ctr, dst, dst, len);
@@ -1162,7 +1204,7 @@ pub(super) unsafe fn keystream<B: Backend>(
             ctr_xor::<B>(k, &mut ctr, zeroes.as_ptr(), d, 16);
             d = d.add(16);
         }
-        let _ = B::chunk_crypt_ghash(k, &mut ctr, zero, held, zeroes.as_ptr(), d);
+        let _ = B::chunk_crypt_ghash::<false>(k, &mut ctr, zero, held, zeroes.as_ptr(), d);
     }
     out
 }

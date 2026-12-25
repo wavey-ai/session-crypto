@@ -2,10 +2,11 @@
 //! 800-38D), for messages the size of a packet. **Not audited.**
 //!
 //! The fast paths are single-pass kernels written with `core::arch` intrinsics
-//! for the AES and carry-less multiplication instructions of x86-64 and AArch64,
-//! chosen at run time: see [`Kernel`]. On every other CPU the same types run
-//! [`Kernel::PORTABLE`]: AES in a bitsliced form and GHASH with integer
-//! multiplications, both without a table or a branch that depends on a secret.
+//! for the AES and carry-less multiplication instructions of x86-64, x86 and
+//! AArch64, chosen at run time: see [`Kernel`]. On every other CPU the same types
+//! run [`Kernel::PORTABLE`]: AES in a bitsliced form and GHASH with integer
+//! multiplications (on AArch64 with NEON's products of bytes), both without a
+//! table or a branch that depends on a secret.
 //! No C, no assembly, no build script and no dependency outside this workspace.
 //!
 //! <div class="warning">
@@ -74,21 +75,30 @@
 //! In the kernels every step that depends on the key or the data is an AES
 //! round instruction, a carry-less multiplication, or an XOR, shuffle or shift
 //! of a register; in the portable implementation it is a logical operation, a
-//! shift or an integer multiplication. Branches and addresses depend on lengths
-//! only, and the tag is compared in constant time. That this holds for the
-//! compiled code is for the tests and scripts to show, for the builds they look
-//! at: see the README.
+//! shift or a multiplication. Branches and addresses depend on lengths only, and
+//! the tag is compared in constant time. That this holds for the compiled code is
+//! for the tests and scripts to show, for the builds they look at: see the README.
 //!
-//! A key is overwritten when it is dropped. [`Aes256Gcm::new`] builds it on the
-//! heap, where it stays; [`Aes256Gcm::new_in`] builds it in a place of the
-//! caller's. A key that is *moved* leaves its old bytes behind, as any value
-//! does in Rust.
+//! That these *instructions* take the same time for all operands is up to the
+//! processor. Arm and Intel promise it for them in a mode that a program or the
+//! operating system switches on, `PSTATE.DIT` on AArch64 from Armv8.4 on and
+//! DOITM on Intel from Ice Lake on. This crate does not: DIT belongs to whoever
+//! owns the thread, and DOITM takes the operating system.
+//!
+//! A key is overwritten when it is dropped, and it stays where it was built: a
+//! key that is *moved* would leave its old bytes behind, as any value does in
+//! Rust, and nothing would overwrite those. So [`Aes256Gcm::new`] gives it out as
+//! a [`Pin`] of a box, out of which safe code cannot move it, and
+//! [`Aes256Gcm::new_in`], which builds it in a place of the caller's, as a [`Pin`]
+//! of a reference. A key that is never dropped, as with [`core::mem::forget`], is
+//! not overwritten either.
 //!
 //! What the kernels put on the stack while they work is not a secret: they are
-//! written so that round keys, powers of the hash key and AES states stay in
-//! registers, and `tests/residue.rs` checks the stack after every kind of call
-//! for the build it runs in. The portable implementation, and key setup, put
-//! such values there and overwrite them before they return. What this does not
+//! written so that round keys, powers of the hash key, AES states and plaintext
+//! stay in registers, and `tests/residue.rs` checks the stack after every kind of
+//! call for the build it runs in. The portable implementation, key setup, and the
+//! kernels on 32-bit x86 (which has too few registers) put such values there and
+//! overwrite them before they return. What this does not
 //! cover: the CPU's registers, which hold parts of the key after a call until
 //! something else uses them; and builds other than those that the scripts look
 //! at (the README names them).
@@ -100,7 +110,10 @@
         target_endian = "little",
         target_feature = "neon"
     ),
-    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ),
 ))]
 mod accel;
 mod kernel;
@@ -111,7 +124,9 @@ mod soft;
 mod tests;
 
 use core::fmt;
+use core::marker::PhantomPinned;
 use core::mem::MaybeUninit;
+use core::pin::Pin;
 use key::RawKey;
 
 pub use kernel::Kernel;
@@ -157,10 +172,32 @@ impl core::error::Error for OpenError {}
 /// the same time, as long as [no nonce is used
 /// twice](crate#the-nonce-is-your-duty).
 ///
-/// Dropping it overwrites all of it. It cannot be cloned or moved out of its
-/// box: either would leave a copy that nothing overwrites.
+/// Dropping it overwrites all of it. It cannot be cloned, and safe code cannot
+/// move it out of its box, nor exchange it with another key: each would leave a
+/// copy that nothing overwrites.
+///
+/// ```compile_fail,E0507
+/// # use aes_gcm_simd::Aes256Gcm;
+/// let key = Aes256Gcm::new(&[7; 32]);
+/// let moved: Aes256Gcm = *key;
+/// ```
+///
+/// ```compile_fail,E0596
+/// # use aes_gcm_simd::Aes256Gcm;
+/// let (mut a, mut b) = (Aes256Gcm::new(&[7; 32]), Aes256Gcm::new(&[8; 32]));
+/// std::mem::swap(&mut *a, &mut *b);
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use aes_gcm_simd::Aes256Gcm;
+/// let key = Aes256Gcm::new(&[7; 32]);
+/// let moved: Aes256Gcm = *std::pin::Pin::into_inner(key);
+/// ```
 #[repr(transparent)]
-pub struct Aes256Gcm(RawKey);
+pub struct Aes256Gcm {
+    raw: RawKey,
+    _stays: PhantomPinned,
+}
 
 impl Aes256Gcm {
     /// Length of a key in bytes.
@@ -172,8 +209,12 @@ impl Aes256Gcm {
     /// The first call in a process also makes that choice, and tests the kernel
     /// ([`Kernel::self_test`]). To keep that off a time-critical path, call
     /// [`Kernel::selected`] beforehand.
+    ///
+    /// # Panics
+    ///
+    /// If no kernel passes its self-test, as [`Kernel::selected`].
     #[must_use]
-    pub fn new(key: &[u8; KEY_LEN]) -> Box<Self> {
+    pub fn new(key: &[u8; KEY_LEN]) -> Pin<Box<Self>> {
         Self::with_kernel(Kernel::selected(), key).expect("the selected kernel is supported")
     }
 
@@ -181,11 +222,11 @@ impl Aes256Gcm {
     /// not support it. For tests and measurements: a kernel that is asked for is
     /// used without a self-test.
     #[must_use]
-    pub fn with_kernel(kernel: Kernel, key: &[u8; KEY_LEN]) -> Option<Box<Self>> {
+    pub fn with_kernel(kernel: Kernel, key: &[u8; KEY_LEN]) -> Option<Pin<Box<Self>>> {
         let mut slot = Box::new_uninit();
         Self::new_in(&mut slot, kernel, key)?;
         // SAFETY: `new_in` has made a key in `slot`.
-        Some(unsafe { slot.assume_init() })
+        Some(Box::into_pin(unsafe { slot.assume_init() }))
     }
 
     /// Expands `key` directly into `slot`, all of which is overwritten; `None`,
@@ -198,31 +239,34 @@ impl Aes256Gcm {
     /// let mut slot = Box::<Aes256Gcm>::new_uninit();
     /// let made = Aes256Gcm::new_in(&mut slot, Kernel::selected(), &[7; 32]);
     /// assert!(made.is_some());
-    /// // SAFETY: `new_in` has just made a key there.
-    /// let key = unsafe { slot.assume_init() };
+    /// // SAFETY: `new_in` has just made a key there, and the box is not moved out
+    /// // of before the key is dropped.
+    /// let key = Box::into_pin(unsafe { slot.assume_init() });
     /// # let _ = key;
     /// ```
     ///
     /// Whoever owns `slot` is responsible for dropping the key, which is what
-    /// overwrites it.
+    /// overwrites it, and for leaving `slot` where it is until then: like every
+    /// `MaybeUninit` it can be moved, with the key's bytes.
     pub fn new_in<'a>(
         slot: &'a mut MaybeUninit<Self>,
         kernel: Kernel,
         key: &[u8; KEY_LEN],
-    ) -> Option<&'a mut Self> {
+    ) -> Option<Pin<&'a mut Self>> {
         // SAFETY: `Self` is a transparent wrapper around `RawKey`, so the two
         // have the same layout; `init` leaves a complete key behind if it
-        // returns `true`.
+        // returns `true`. Nothing here depends on the key staying where it is but
+        // that no copy of it is left behind.
         unsafe {
             let raw = &mut *core::ptr::from_mut(slot).cast::<MaybeUninit<RawKey>>();
-            RawKey::init(raw, kernel, key).then(|| slot.assume_init_mut())
+            RawKey::init(raw, kernel, key).then(|| Pin::new_unchecked(slot.assume_init_mut()))
         }
     }
 
     /// The kernel this key runs on.
     #[must_use]
     pub fn kernel(&self) -> Kernel {
-        self.0.kernel()
+        self.raw.kernel()
     }
 
     /// Encrypts `plaintext` into `ciphertext`, which must have the same length,
@@ -244,7 +288,7 @@ impl Aes256Gcm {
         plaintext: &[u8],
         ciphertext: &mut [u8],
     ) -> [u8; TAG_LEN] {
-        self.0.seal(nonce, aad, plaintext, ciphertext)
+        self.raw.seal(nonce, aad, plaintext, ciphertext)
     }
 
     /// Encrypts `buf` in place and returns the tag over `aad` and the
@@ -264,7 +308,7 @@ impl Aes256Gcm {
         aad: &[u8],
         buf: &mut [u8],
     ) -> [u8; TAG_LEN] {
-        self.0.seal_in_place(nonce, aad, buf)
+        self.raw.seal_in_place(nonce, aad, buf)
     }
 
     /// Verifies `tag` over `aad` and `ciphertext` and decrypts into
@@ -287,7 +331,7 @@ impl Aes256Gcm {
         plaintext: &mut [u8],
         tag: &[u8; TAG_LEN],
     ) -> Result<(), OpenError> {
-        if self.0.open(nonce, aad, ciphertext, plaintext, tag) {
+        if self.raw.open(nonce, aad, ciphertext, plaintext, tag) {
             Ok(())
         } else {
             Err(OpenError)
@@ -312,7 +356,7 @@ impl Aes256Gcm {
         buf: &mut [u8],
         tag: &[u8; TAG_LEN],
     ) -> Result<(), OpenError> {
-        if self.0.open_in_place(nonce, aad, buf, tag) {
+        if self.raw.open_in_place(nonce, aad, buf, tag) {
             Ok(())
         } else {
             Err(OpenError)

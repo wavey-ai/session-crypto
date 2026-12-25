@@ -10,23 +10,22 @@
 mod aes;
 mod ghash;
 
-use crate::kernel::{Imp, Nonce, Ops, Store};
+use crate::kernel::{bit_lengths, Imp, Nonce, Ops, Store};
 use aes::{Native, RoundKeys};
-use ghash::Power;
+use ghash::Powers;
 
 /// The key material of the portable kernel.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct KeyData {
     round_keys: RoundKeys<Native>,
-    powers: [Power; 8],
+    powers: Powers,
 }
 
 /// How many bytes of the stack a call may use, which it overwrites before it
-/// returns. The x86-64 release build uses about 1.4 KiB below the wipe (frame
-/// sizes read from its code: 920 bytes for the body of `seal`, 392 for
-/// `Hash::bytes`, and saved registers); other builds differ, and
-/// `tests/residue.rs` finds what a deeper one leaves behind.
+/// returns. The x86-64 release build uses about 1.5 KiB below the wipe (frame
+/// sizes read from its code); other builds differ, and `tests/residue.rs` finds
+/// what a deeper one leaves behind.
 const STACK: usize = 4096;
 
 /// This kernel's entry for the table of kernels.
@@ -39,7 +38,7 @@ pub(crate) static KERNEL: Imp = Imp {
         seal,
         open,
         #[cfg(test)]
-        keystream: None,
+        keystream: tests::keystream,
     },
 };
 
@@ -56,40 +55,77 @@ unsafe fn setup(store: *mut Store, key: &[u8; 32]) {
     secret_bytes::wipe(&mut round_keys);
     let mut h = [[0u8; 16]; 8];
     aes::encrypt(&k.round_keys, &mut h);
-    ghash::powers(u128::from_be_bytes(h[0]), &mut k.powers);
+    k.powers.fill(u128::from_be_bytes(h[0]));
     secret_bytes::wipe(&mut h);
 }
 
-/// The nonce in bytes.
-#[inline(always)]
-fn nonce_bytes(nonce: Nonce) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[..8].copy_from_slice(&nonce.0.to_le_bytes());
-    n[8..].copy_from_slice(&nonce.1.to_le_bytes());
-    n
+/// The keystream of a message, eight blocks at a time: `AES_K(nonce || i)` for
+/// `i = 1`, which masks the tag, and then 2, 3 and so on for the data.
+struct Keystream<'a> {
+    k: &'a KeyData,
+    nonce: Nonce,
+    /// The counter of the first of `blocks`.
+    counter: u32,
+    blocks: [[u8; 16]; 8],
+    /// How many of `blocks` are used up.
+    used: usize,
 }
 
-/// Eight blocks of keystream, `AES_K(nonce || counter + i)`.
-#[inline(always)]
-fn keystream(k: &KeyData, nonce: &[u8; 12], counter: u32, out: &mut [[u8; 16]; 8]) {
-    for (i, block) in out.iter_mut().enumerate() {
-        block[..12].copy_from_slice(nonce);
-        block[12..].copy_from_slice(&counter.wrapping_add(i as u32).to_be_bytes());
+impl<'a> Keystream<'a> {
+    #[inline(always)]
+    fn new(k: &'a KeyData, nonce: Nonce) -> Self {
+        let mut new = Keystream {
+            k,
+            nonce,
+            counter: 1,
+            blocks: [[0; 16]; 8],
+            used: 0,
+        };
+        new.make();
+        new
     }
-    aes::encrypt(&k.round_keys, out);
+
+    /// Makes `blocks` from `counter`.
+    #[inline(always)]
+    fn make(&mut self) {
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            block[..8].copy_from_slice(&self.nonce.0.to_le_bytes());
+            block[8..12].copy_from_slice(&self.nonce.1.to_le_bytes());
+            // Modulo 2^32, as GCM's inc32.
+            block[12..].copy_from_slice(&self.counter.wrapping_add(i as u32).to_be_bytes());
+        }
+        aes::encrypt(&self.k.round_keys, &mut self.blocks);
+    }
+
+    /// Goes on by eight blocks.
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.counter = self.counter.wrapping_add(8);
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> &[u8; 16] {
+        if self.used == 8 {
+            self.advance();
+            self.make();
+            self.used = 0;
+        }
+        self.used += 1;
+        &self.blocks[self.used - 1]
+    }
 }
 
 /// GHASH over whole groups of eight blocks with one reduction each: the blocks
 /// are collected here until there are eight, or until the end.
 struct Hash<'a> {
-    powers: &'a [Power; 8],
+    powers: &'a Powers,
     y: u128,
     blocks: [[u8; 16]; 8],
     count: usize,
 }
 
 impl<'a> Hash<'a> {
-    fn new(powers: &'a [Power; 8]) -> Self {
+    fn new(powers: &'a Powers) -> Self {
         Hash {
             powers,
             y: 0,
@@ -103,9 +139,18 @@ impl<'a> Hash<'a> {
         self.blocks[self.count] = block;
         self.count += 1;
         if self.count == 8 {
-            self.y = ghash::group(self.powers, self.y, &self.blocks, 8);
-            self.count = 0;
+            self.group(8);
         }
+    }
+
+    /// Absorbs the first `count` of `blocks`.
+    ///
+    /// One function for all: `ghash::group` is long, and it is called once for
+    /// eight blocks.
+    #[inline(never)]
+    fn group(&mut self, count: usize) {
+        self.y = ghash::group(self.powers, self.y, &self.blocks, count);
+        self.count = 0;
     }
 
     /// `bytes`, the last block filled up with zeroes.
@@ -123,19 +168,19 @@ impl<'a> Hash<'a> {
 
     /// The hash after the lengths block.
     fn finish(mut self, aad_len: usize, len: usize) -> u128 {
+        let (aad_bits, bits) = bit_lengths(aad_len, len);
         let mut lengths = [0u8; 16];
-        lengths[..8].copy_from_slice(&((aad_len as u64) << 3).to_be_bytes());
-        lengths[8..].copy_from_slice(&((len as u64) << 3).to_be_bytes());
+        lengths[..8].copy_from_slice(&aad_bits.to_be_bytes());
+        lengths[8..].copy_from_slice(&bits.to_be_bytes());
         self.block(lengths);
         if self.count > 0 {
-            self.y = ghash::group(self.powers, self.y, &self.blocks, self.count);
+            self.group(self.count);
         }
         self.y
     }
 }
 
-/// Encrypts or decrypts `len` bytes from `src` to `dst`, starting with data
-/// block 0 (counter 2), with the keystream of counters 1 to 8 in `first`, and
+/// Encrypts or decrypts `len` bytes from `src` to `dst` with the `keystream`, and
 /// hands each ciphertext block to `hash` if there is one.
 ///
 /// # Safety
@@ -143,24 +188,16 @@ impl<'a> Hash<'a> {
 /// As `Ops::seal`.
 #[inline(always)]
 unsafe fn ctr(
-    k: &KeyData,
-    nonce: &[u8; 12],
-    first: &[[u8; 16]; 8],
+    keystream: &mut Keystream<'_>,
     src: *const u8,
     dst: *mut u8,
     len: usize,
     mut hash: Option<&mut Hash<'_>>,
 ) {
-    let mut ks = *first;
-    let mut used = 1;
-    let mut counter = 1u32;
+    #[cfg(test)]
+    tests::CTR_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut done = 0;
     while done < len {
-        if used == 8 {
-            counter = counter.wrapping_add(8);
-            keystream(k, nonce, counter, &mut ks);
-            used = 0;
-        }
         let n = if len - done < 16 { len - done } else { 16 };
         let mut block = [0u8; 16];
         // SAFETY: `done + n <= len`, within both ranges, which are identical or
@@ -168,7 +205,7 @@ unsafe fn ctr(
         unsafe {
             core::ptr::copy_nonoverlapping(src.add(done), block.as_mut_ptr(), n);
         }
-        for (b, s) in block.iter_mut().zip(&ks[used]) {
+        for (b, s) in block.iter_mut().zip(keystream.next()) {
             *b ^= s;
         }
         // SAFETY: as above.
@@ -182,7 +219,6 @@ unsafe fn ctr(
             }
             hash.block(block);
         }
-        used += 1;
         done += n;
     }
 }
@@ -202,15 +238,13 @@ unsafe fn seal(
     let k = unsafe { &store.soft };
     let mut tag = [0u8; 16];
     secret_bytes::with_clean_stack::<STACK, _>(|| {
-        let nonce = nonce_bytes(nonce);
-        let mut first = [[0u8; 16]; 8];
-        keystream(k, &nonce, 1, &mut first);
+        let mut keystream = Keystream::new(k, nonce);
+        let mask = u128::from_be_bytes(*keystream.next());
         let mut hash = Hash::new(&k.powers);
         hash.bytes(aad);
         // SAFETY: the caller's contract.
-        unsafe { ctr(k, &nonce, &first, src, dst, len, Some(&mut hash)) };
-        let y = hash.finish(aad.len(), len) ^ u128::from_be_bytes(first[0]);
-        tag = y.to_be_bytes();
+        unsafe { ctr(&mut keystream, src, dst, len, Some(&mut hash)) };
+        tag = (hash.finish(aad.len(), len) ^ mask).to_be_bytes();
     });
     tag
 }
@@ -229,33 +263,78 @@ unsafe fn open(
 ) -> bool {
     // SAFETY: `setup` made the `soft` field.
     let k = unsafe { &store.soft };
+    // Written by reference: a `bool` that is returned leaves the rest of its
+    // register behind, in which the two tags were compared.
+    let mut authentic = false;
     secret_bytes::with_clean_stack::<STACK, _>(|| {
-        let nonce = nonce_bytes(nonce);
-        let mut first = [[0u8; 16]; 8];
-        keystream(k, &nonce, 1, &mut first);
+        let mut keystream = Keystream::new(k, nonce);
+        let mask = u128::from_be_bytes(*keystream.next());
         let mut hash = Hash::new(&k.powers);
         hash.bytes(aad);
         // SAFETY: `src` is readable for `len` bytes.
         hash.bytes(unsafe { core::slice::from_raw_parts(src, len) });
-        let y = hash.finish(aad.len(), len) ^ u128::from_be_bytes(first[0]);
+        let expected = (hash.finish(aad.len(), len) ^ mask).to_be_bytes();
         // Whether the message is authentic is not secret: the caller learns it,
         // and so does whoever sent it, from what the receiver does next.
-        if !secret_bytes::Mask::equal_bytes(&y.to_be_bytes(), tag).declassify() {
+        if !secret_bytes::Mask::equal_bytes(&expected, tag).declassify() {
             if !core::ptr::eq(src, dst) {
                 // SAFETY: `dst` is writable for `len` bytes.
                 unsafe { dst.write_bytes(0, len) };
             }
-            return false;
+            return;
         }
         // SAFETY: the caller's contract.
-        unsafe { ctr(k, &nonce, &first, src, dst, len, None) };
-        true
-    })
+        unsafe { ctr(&mut keystream, src, dst, len, None) };
+        authentic = true;
+    });
+    authentic
 }
 
 #[cfg(test)]
-mod tests {
-    use super::aes::{self, Plane, Wide};
+pub(crate) mod tests {
+    use super::aes::{self, Plane, Rows, Wide};
+    use super::{ctr, Keystream, Nonce, Store};
+    use std::cell::Cell;
+
+    std::thread_local! {
+        /// How often [`ctr`] was called: the only place that writes a plaintext.
+        pub(crate) static CTR_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// What `gcm::keystream` is for the fast kernels: the keystream after
+    /// `singles + 8 * eights` data blocks, through the real `ctr`, and `AES_K` of
+    /// the blocks in `want`.
+    ///
+    /// # Safety
+    ///
+    /// `store` was set up by this kernel.
+    pub(super) unsafe fn keystream(
+        store: &Store,
+        nonce: Nonce,
+        singles: usize,
+        eights: u64,
+        want: &mut Vec<[u8; 16]>,
+    ) -> Vec<[u8; 16]> {
+        // SAFETY: the caller's contract.
+        let k = unsafe { &store.soft };
+        let mut keystream = Keystream::new(k, nonce);
+        for _ in 0..=singles {
+            keystream.next();
+        }
+        for _ in 0..eights {
+            keystream.advance();
+        }
+        keystream.make();
+        let mut got = vec![[0u8; 16]; 40];
+        let p = got.as_mut_ptr().cast::<u8>();
+        // SAFETY: the 16 * 40 bytes of `got`, in place.
+        unsafe { ctr(&mut keystream, p, p, 16 * got.len(), None) };
+        want.truncate(got.len());
+        for eight in want.as_chunks_mut::<8>().0 {
+            aes::encrypt(&k.round_keys, eight);
+        }
+        got
+    }
 
     /// The S-box by its definition (FIPS 197 §5.1.1): the inverse in GF(2^8)
     /// as `x^254`, then the affine map.
@@ -330,6 +409,7 @@ mod tests {
             0x60, 0x89,
         ];
         assert_eq!(encrypt_one::<Wide>(&key, plain), cipher);
+        assert_eq!(encrypt_one::<Rows>(&key, plain), cipher);
         assert_eq!(encrypt_one::<aes::Native>(&key, plain), cipher);
     }
 
@@ -353,44 +433,39 @@ mod tests {
         );
     }
 
-    /// An operation on eight blocks.
-    type Op = dyn Fn(&[[u8; 16]; 8]) -> [[u8; 16]; 8];
-
-    /// The vector planes and the integer ones agree on every operation.
+    /// The planes of every kind agree on every operation.
     #[test]
     fn planes_agree() {
         let blocks: [[u8; 16]; 8] =
             core::array::from_fn(|b| core::array::from_fn(|i| (b * 37 + i * 101 + 5) as u8));
-        let check = |f: &Op, g: &Op| {
-            assert_eq!(f(&blocks), g(&blocks));
-        };
         fn via<P: Plane>(blocks: &[[u8; 16]; 8], op: impl Fn(P) -> P) -> [[u8; 16]; 8] {
             let planes = P::pack(blocks).map(op);
             let mut out = [[0; 16]; 8];
             P::unpack(&planes, &mut out);
             out
         }
-        check(&|b| via::<Wide>(b, |p| p), &|b| {
-            via::<aes::Native>(b, |p| p)
-        });
+        macro_rules! agree {
+            ($($op:ident $(::<$k:literal>)?),*) => {$({
+                let want = via::<Wide>(&blocks, |p| p.$op$(::<$k>)?());
+                assert_eq!(via::<Rows>(&blocks, |p| p.$op$(::<$k>)?()), want);
+                assert_eq!(via::<aes::Native>(&blocks, |p| p.$op$(::<$k>)?()), want);
+            })*};
+        }
+        agree!(clone, last, rho::<0>, rho::<1>, rho::<2>, rho::<3>);
+        agree!(rho2::<0>, rho2::<1>, rho2::<2>, rho2::<3>);
         assert_eq!(via::<Wide>(&blocks, |p| p), blocks);
-        check(&|b| via::<Wide>(b, Wide::rho::<1>), &|b| {
-            via::<aes::Native>(b, aes::Native::rho::<1>)
-        });
-        check(&|b| via::<Wide>(b, Wide::rho::<2>), &|b| {
-            via::<aes::Native>(b, aes::Native::rho::<2>)
-        });
-        check(&|b| via::<Wide>(b, Wide::rho::<3>), &|b| {
-            via::<aes::Native>(b, aes::Native::rho::<3>)
-        });
-        check(&|b| via::<Wide>(b, Wide::rho2::<1>), &|b| {
-            via::<aes::Native>(b, aes::Native::rho2::<1>)
-        });
-        check(&|b| via::<Wide>(b, Wide::last), &|b| {
-            via::<aes::Native>(b, aes::Native::last)
-        });
+        fn s_box<P: Plane>(blocks: &[[u8; 16]; 8]) -> [[u8; 16]; 8] {
+            let (mut planes, mut out) = (P::pack(blocks), [[0; 16]; 8]);
+            P::sub_bytes(&mut planes);
+            P::unpack(&planes, &mut out);
+            out
+        }
+        let want = blocks.map(|b| b.map(|x| sbox(x) ^ 0x63));
+        assert_eq!(s_box::<Wide>(&blocks), want);
+        assert_eq!(s_box::<Rows>(&blocks), want);
+        assert_eq!(s_box::<aes::Native>(&blocks), want);
         // rho by one row and one column, by its definition on the state.
-        let moved = via::<Wide>(&blocks, Wide::rho::<1>);
+        let moved = via::<Wide>(&blocks, |p| p.rho::<1>());
         for (b, m) in blocks.iter().zip(&moved) {
             for r in 0..4 {
                 for c in 0..4 {

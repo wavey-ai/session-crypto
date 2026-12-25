@@ -56,7 +56,7 @@
 
 use super::gcm::{self, fresh, Backend, KeyData, POLY, POWERS};
 use super::x86::{pin_zmm, Vaes256};
-use crate::kernel::{Imp, Nonce, Ops, Store};
+use crate::kernel::{bit_lengths, Imp, Nonce, Ops, Store};
 use core::arch::x86_64::*;
 
 /// The back end of the generic code this kernel uses: key setup and counter
@@ -720,7 +720,8 @@ unsafe fn short<const V: usize, const OPEN: bool>(
     // associated data is `a + n + 1 <= 16` blocks from the end; the fourth
     // lane is free for the lengths, with `H^1`.
     unsafe {
-        let lengths = Generic::x_from_limbs((aad.len() as u64) * 8, (len as u64) * 8);
+        let (aad_bits, bits) = bit_lengths(aad.len(), len);
+        let lengths = Generic::x_from_limbs(aad_bits, bits);
         let blocks = aad.len().div_ceil(16) + len.div_ceil(16) + 1;
         let x = reverse(_mm512_maskz_loadu_epi8(
             first_bytes(aad.len()),
@@ -818,7 +819,8 @@ unsafe fn pass<const OPEN: bool>(
         let (mut src, mut dst, mut rem) = (src, dst, len);
         let mut c = Generic::ctr_init(nonce);
         let [j0] = Generic::x_ctrs::<1>(&mut c);
-        let lengths = Generic::x_from_limbs((aad.len() as u64) * 8, (len as u64) * 8);
+        let (aad_bits, bits) = bit_lengths(aad.len(), len);
+        let lengths = Generic::x_from_limbs(aad_bits, bits);
 
         let mut y = ghash_aad(k, aad);
         while rem > LAST {
@@ -931,7 +933,7 @@ pub(crate) static KERNEL: Imp = Imp {
         seal,
         open,
         #[cfg(test)]
-        keystream: Some(keystream),
+        keystream,
     },
 };
 

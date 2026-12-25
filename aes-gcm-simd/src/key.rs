@@ -6,8 +6,8 @@ use core::mem::MaybeUninit;
 
 /// GCM's input limits (SP 800-38D §5.2.1.1).
 #[inline(always)]
-pub(crate) fn within_limits(aad: &[u8], len: usize) -> bool {
-    len as u64 <= MAX_PLAINTEXT_LEN && aad.len() as u64 <= MAX_AAD_LEN
+pub(crate) fn within_limits(aad_len: usize, len: usize) -> bool {
+    len as u64 <= MAX_PLAINTEXT_LEN && aad_len as u64 <= MAX_AAD_LEN
 }
 
 /// How many bytes of the stack key setup may have used, which are overwritten
@@ -83,7 +83,7 @@ impl RawKey {
     ///
     /// `src` valid for reads and `dst` for writes of `len` bytes; the two
     /// ranges identical or disjoint.
-    #[cfg(test)]
+    #[cfg(all(test, target_pointer_width = "64"))]
     pub(crate) unsafe fn seal_raw(
         &self,
         nonce: [u8; NONCE_LEN],
@@ -92,7 +92,7 @@ impl RawKey {
         dst: *mut u8,
         len: usize,
     ) -> Option<[u8; TAG_LEN]> {
-        if !within_limits(aad, len) {
+        if !within_limits(aad.len(), len) {
             return None;
         }
         // SAFETY: `init` found the kernel of `self.ops` supported and set up
@@ -118,7 +118,7 @@ impl RawKey {
         len: usize,
         tag: &[u8; TAG_LEN],
     ) -> bool {
-        if !within_limits(aad, len) {
+        if !within_limits(aad.len(), len) {
             return false;
         }
         // SAFETY: as in `seal_raw`.
@@ -139,7 +139,7 @@ impl RawKey {
             "plaintext and ciphertext differ in length"
         );
         assert!(
-            within_limits(aad, plain.len()),
+            within_limits(aad.len(), plain.len()),
             "input too long for AES-GCM"
         );
         // SAFETY: `init` found the kernel of `self.ops` supported and set up
@@ -167,7 +167,7 @@ impl RawKey {
         buf: &mut [u8],
     ) -> [u8; TAG_LEN] {
         let (p, len) = (buf.as_mut_ptr(), buf.len());
-        assert!(within_limits(aad, len), "input too long for AES-GCM");
+        assert!(within_limits(aad.len(), len), "input too long for AES-GCM");
         // SAFETY: as in `seal`; source and destination are the same `len` bytes,
         // readable and writable through the one pointer derived from the
         // exclusive slice.
@@ -227,18 +227,17 @@ impl RawKey {
     /// The keystream that every route through the kernel makes after
     /// `singles + 8 * eights` data blocks (see `gcm::keystream`), and what it
     /// should be, given the counter blocks `want` (which is cut to the same
-    /// number of blocks). `None` for a kernel without that test support.
-    #[allow(clippy::type_complexity)]
+    /// number of blocks).
     pub(crate) fn keystream(
         &self,
         nonce: [u8; 12],
         singles: usize,
         eights: u64,
         mut want: Vec<[u8; 16]>,
-    ) -> Option<(Vec<[u8; 16]>, Vec<[u8; 16]>)> {
-        let f = self.ops.keystream?;
+    ) -> (Vec<[u8; 16]>, Vec<[u8; 16]>) {
+        let f = self.ops.keystream;
         // SAFETY: as in `seal_raw`.
         let got = unsafe { f(&self.store, nonce_words(nonce), singles, eights, &mut want) };
-        Some((got, want))
+        (got, want)
     }
 }

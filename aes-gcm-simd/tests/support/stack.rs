@@ -1,12 +1,11 @@
-//! A stack that can be read after something has run on it. For Linux and macOS
-//! on 64-bit processors.
+//! A stack that can be read after something has run on it. For Linux and macOS.
 
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ffi::c_void;
 use std::hint::black_box;
 
 /// `pthread_attr_t`: 56 bytes in glibc and musl on x86-64, 64 in glibc on
-/// AArch64 and on macOS.
+/// AArch64 and on macOS, 36 on processors with 32 bits.
 #[repr(C, align(16))]
 struct Attr([u64; 8]);
 

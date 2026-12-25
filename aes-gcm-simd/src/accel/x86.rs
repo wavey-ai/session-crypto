@@ -1,4 +1,5 @@
-//! AES-256-GCM primitives for x86_64.
+//! AES-256-GCM primitives for x86-64 and, the two kernels with 128-bit vectors,
+//! for 32-bit x86.
 //!
 //! Four kernels share this code:
 //!
@@ -45,13 +46,16 @@
 use super::gcm::{self, in_memory, Backend, Between, KeyData, POLY, POWERS};
 use super::{has, kernel};
 use crate::kernel::Nonce;
+#[cfg(target_arch = "x86")]
+use core::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
 /// `PSHUFB` mask that reverses the 16 bytes of a block.
 ///
 /// # Safety
 ///
-/// SSE2 (always present on x86_64).
+/// SSE2 (always present where this is compiled).
 #[inline(always)]
 unsafe fn bswap128() -> __m128i {
     // SAFETY: register-only, SSE2.
@@ -237,12 +241,14 @@ unsafe impl Simd for Xmm {
 }
 
 /// 256-bit vectors: AVX2, VAES and (for `clmul` only) VPCLMULQDQ.
+#[cfg(target_arch = "x86_64")]
 struct Ymm;
 
 // SAFETY: exactly the instruction sets named above; the kernels that use this
 // type enable them after run-time detection, and `clmul` is only reached from
 // the kernel that enables VPCLMULQDQ. Memory accesses are the 32 bytes `load`
 // and `store` document.
+#[cfg(target_arch = "x86_64")]
 unsafe impl Simd for Ymm {
     type V = __m256i;
     const LANES: usize = 2;
@@ -367,6 +373,9 @@ macro_rules! define_pin {
         #[inline]
         #[target_feature(enable = $feature)]
         pub(super) unsafe fn $name(mut v: $v) -> $v {
+            if cfg!(miri) {
+                return v; // Miri has no `asm!`, not even an empty one.
+            }
             // SAFETY: there is no instruction in it: `v` goes in and comes out
             // in the same register.
             unsafe {
@@ -377,7 +386,9 @@ macro_rules! define_pin {
     };
 }
 define_pin!(pin_xmm, __m128i, xmm_reg, "sse2");
+#[cfg(target_arch = "x86_64")]
 define_pin!(pin_ymm, __m256i, ymm_reg, "avx");
+#[cfg(target_arch = "x86_64")]
 define_pin!(pin_zmm, __m512i, zmm_reg, "avx512f");
 
 /// Round key `r` in every lane.
@@ -509,13 +520,20 @@ unsafe fn ghash_vectors<S: Simd>(k: &KeyData, y: __m128i, p: *const u8, count: u
             mid: z,
             hi: z,
         };
-        for j in 0..count {
-            let mut x = S::shuffle(S::load(p.add(j * S::BYTES)), rev);
-            if j == 0 {
-                x = S::xor(x, S::first(y));
-            }
-            mul_vector::<S>(&mut sums, x, k, count, j);
+        // Written out: `count` is a constant wherever this is called, but not every
+        // build unrolls a loop over it.
+        macro_rules! products {
+            ($($j:literal)*) => {$(
+                if $j < count {
+                    let mut x = S::shuffle(S::load(p.add($j * S::BYTES)), rev);
+                    if $j == 0 {
+                        x = S::xor(x, S::first(y));
+                    }
+                    mul_vector::<S>(&mut sums, x, k, count, $j);
+                }
+            )*};
         }
+        products!(0 1 2 3 4 5 6 7);
         S::fold(reduce::<S>(sums, poly::<S>(k)))
     }
 }
@@ -543,12 +561,18 @@ unsafe fn crypt_vectors<S: Simd>(
         let base = S::splat(if S::LANES == 1 { *c } else { pin_xmm(*c) });
         *c = _mm_add_epi32(*c, _mm_cvtsi32_si128((count * S::LANES) as i32));
         let mut s = counters::<S>(k, base, count);
-        for r in 1..14 {
-            let rk = round_key::<S>(k, r);
-            for v in s.iter_mut().take(count) {
-                *v = S::aesenc(*v, rk);
-            }
+        // Written out. For x86-64-v3 at `opt-level` 2 the compiler kept a loop here,
+        // with too few registers for what lives across it, and put the hash on the
+        // stack: with the ciphertext, that gives the hash key.
+        macro_rules! rounds {
+            ($($r:literal)*) => {$(
+                let rk = round_key::<S>(k, $r);
+                for v in s.iter_mut().take(count) {
+                    *v = S::aesenc(*v, rk);
+                }
+            )*};
         }
+        rounds!(1 2 3 4 5 6 7 8 9 10 11 12 13);
         last_round::<S>(k, &mut s, src, dst, count);
     }
 }
@@ -799,12 +823,20 @@ macro_rules! block_methods {
 
         #[inline(always)]
         unsafe fn x_limbs(x: __m128i) -> (u64, u64) {
+            #[cfg(target_arch = "x86_64")]
             // SAFETY: register-only; the low limb is the low quadword.
             unsafe {
                 (
                     _mm_cvtsi128_si64(_mm_unpackhi_epi64(x, x)) as u64,
                     _mm_cvtsi128_si64(x) as u64,
                 )
+            }
+            #[cfg(target_arch = "x86")]
+            {
+                let mut limbs = [0u64; 2];
+                // SAFETY: the store is of the 16 bytes of `limbs`.
+                unsafe { _mm_storeu_si128(limbs.as_mut_ptr().cast(), x) };
+                (limbs[1], limbs[0])
             }
         }
 
@@ -912,7 +944,7 @@ unsafe impl Backend for Sse {
     }
 
     #[inline(always)]
-    unsafe fn chunk_crypt_ghash(
+    unsafe fn chunk_crypt_ghash<const OPEN: bool>(
         k: &KeyData,
         c: &mut __m128i,
         y: __m128i,
@@ -927,12 +959,14 @@ unsafe impl Backend for Sse {
 
 /// 256-byte chunks with VAES on 256-bit vectors, and GHASH on 256-bit vectors
 /// (`VPCLMUL`) or, after the AES rounds and not between them, on 128-bit ones.
+#[cfg(target_arch = "x86_64")]
 pub(super) struct Vaes256<const VPCLMUL: bool>;
 
 // SAFETY: beyond `Sse`'s instructions the methods use AVX, AVX2 and VAES and,
 // only if `VPCLMUL`, VPCLMULQDQ. The entry point of each instantiation enables
 // exactly its set and is only called after run-time detection. Memory accesses
 // are the bytes each method documents.
+#[cfg(target_arch = "x86_64")]
 unsafe impl<const VPCLMUL: bool> Backend for Vaes256<VPCLMUL> {
     const CHUNK: usize = 256;
     const POWERS_USED: usize = if VPCLMUL { 16 } else { 8 };
@@ -960,7 +994,7 @@ unsafe impl<const VPCLMUL: bool> Backend for Vaes256<VPCLMUL> {
     }
 
     #[inline(always)]
-    unsafe fn chunk_crypt_ghash(
+    unsafe fn chunk_crypt_ghash<const OPEN: bool>(
         k: &KeyData,
         c: &mut __m128i,
         y: __m128i,
@@ -974,7 +1008,9 @@ unsafe impl<const VPCLMUL: bool> Backend for Vaes256<VPCLMUL> {
             if VPCLMUL {
                 (stitched::<Ymm>(k, c, y, held, src, dst), dst)
             } else {
-                let y = Self::chunk_ghash(k, y, held);
+                // Pinned, or the compiler puts the reduction behind the cipher,
+                // which needs the registers of the sums.
+                let y = pin_xmm(Self::chunk_ghash(k, y, held));
                 (y, Self::chunk_crypt(k, c, src, dst))
             }
         }
@@ -1024,6 +1060,7 @@ unsafe impl<const VPCLMUL: bool> Backend for Vaes256<VPCLMUL> {
 
 /// The make and the family of this processor, from CPUID leaves 0 and 1: what
 /// Linux shows as `vendor_id` and `cpu family`.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn processor() -> ([u8; 12], u32) {
     #[allow(unused_unsafe)] // The minimum Rust version still asks for `unsafe`.
     // SAFETY: every x86_64 processor has the instruction and these two leaves.
@@ -1045,6 +1082,7 @@ pub(crate) fn processor() -> ([u8; 12], u32) {
 /// Zen 4, which splits 512-bit vectors in two, and Intel, where some cores lower
 /// their clock for everything that runs on them while such vectors are in use,
 /// are to be measured first.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn measured_with_avx512(processor: ([u8; 12], u32)) -> bool {
     processor == (*b"AuthenticAMD", 0x1A)
 }
@@ -1057,10 +1095,12 @@ kernel! {
     aesni_avx, "aesni-avx", automatic if true, Sse,
     enable ["sse2", "ssse3", "sse4.1", "aes", "pclmulqdq", "avx"], detect []
 }
+#[cfg(target_arch = "x86_64")]
 kernel! {
     vaes_avx2, "vaes-avx2", automatic if true, Vaes256<false>,
     enable ["sse2", "ssse3", "sse4.1", "aes", "pclmulqdq", "avx", "avx2", "vaes"], detect []
 }
+#[cfg(target_arch = "x86_64")]
 kernel! {
     vaes_vpclmul_avx2, "vaes-vpclmulqdq-avx2", automatic if true, Vaes256<true>,
     enable [

@@ -160,6 +160,49 @@ impl OpenSsl {
         (out, tag)
     }
 
+    /// Seals `len` zeroes after `aad_len` zeroes of associated data, a piece at a
+    /// time: `each` gets the ciphertext and where in the message it is.
+    fn seal_zeroes(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad_len: usize,
+        len: usize,
+        mut each: impl FnMut(usize, &[u8]),
+    ) -> [u8; 16] {
+        const PIECE: usize = 1 << 20;
+        let (zeroes, mut out) = (vec![0u8; PIECE], vec![0u8; PIECE + 16]);
+        let mut tag = [0u8; 16];
+        // SAFETY: as in `seal`; no piece is longer than `PIECE`.
+        unsafe {
+            let ctx = (self.new)();
+            assert!(!ctx.is_null());
+            let null = std::ptr::null_mut();
+            let cipher = (self.aes_256_gcm)();
+            let ok = (self.encrypt_init)(ctx, cipher, null, key.as_ptr(), nonce.as_ptr());
+            assert_eq!(ok, 1);
+            let mut n = 0;
+            for (total, dst) in [(aad_len, std::ptr::null_mut()), (len, out.as_mut_ptr())] {
+                let mut done = 0;
+                while done < total {
+                    let now = PIECE.min(total - done);
+                    let src = zeroes.as_ptr();
+                    let ok = (self.encrypt_update)(ctx, dst, &mut n, src, now as c_int);
+                    assert_eq!((ok, n as usize), (1, now));
+                    if !dst.is_null() {
+                        each(done, std::slice::from_raw_parts(dst, now));
+                    }
+                    done += now;
+                }
+            }
+            assert_eq!((self.encrypt_final)(ctx, out.as_mut_ptr(), &mut n), 1);
+            let ok = (self.ctrl)(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag.as_mut_ptr().cast());
+            assert_eq!(ok, 1);
+            (self.free)(ctx);
+        }
+        tag
+    }
+
     fn open(
         &self,
         key: &[u8; 32],
@@ -254,17 +297,46 @@ impl Rng {
     }
 }
 
-#[test]
-fn every_kernel_agrees_with_openssl() {
-    let Some(ssl) = OpenSsl::load() else {
+fn openssl() -> Option<OpenSsl> {
+    let ssl = OpenSsl::load();
+    if ssl.is_none() {
         assert_ne!(
             std::env::var("AES_GCM_SIMD_OPENSSL").as_deref(),
             Ok("require"),
             "AES_GCM_SIMD_OPENSSL=require, and there is no libcrypto"
         );
         println!("skipped: no libcrypto");
-        return;
-    };
+    }
+    ssl
+}
+
+/// Messages and associated data whose lengths do not fit in 32 bits, neither in
+/// bytes nor in bits: 4 GiB and a few bytes.
+#[test]
+#[ignore = "4 GiB of memory, and minutes: cargo test --release --test openssl -- --ignored --nocapture"]
+fn every_kernel_agrees_with_openssl_beyond_32_bits() {
+    let Some(ssl) = openssl() else { return };
+    let (key, nonce) = ([0x5Cu8; 32], [0xA7u8; 12]);
+    const FOUR_GIB: usize = 1 << 32;
+    for (aad_len, len) in [(24, FOUR_GIB + 5), (FOUR_GIB + 15, 33), (0, 1 << 29)] {
+        for kernel in Kernel::all().filter(|k| k.is_supported()) {
+            let ours = Aes256Gcm::with_kernel(kernel, &key).unwrap();
+            let (aad, mut buf) = (vec![0u8; aad_len], vec![0u8; len]);
+            let tag = ours.seal_in_place(nonce, &aad, &mut buf);
+            let want = ssl.seal_zeroes(&key, &nonce, aad_len, len, |at, piece| {
+                assert!(buf[at..at + piece.len()] == *piece, "{kernel}: at {at}");
+            });
+            assert_eq!(tag, want, "{kernel}: {len} bytes, {aad_len} of AAD");
+            let opened = ours.open_in_place(nonce, &aad, &mut buf, &want);
+            assert!(opened.is_ok() && buf.iter().all(|b| *b == 0), "{kernel}");
+            println!("{kernel}: {len} bytes, {aad_len} of AAD: as OpenSSL");
+        }
+    }
+}
+
+#[test]
+fn every_kernel_agrees_with_openssl() {
+    let Some(ssl) = openssl() else { return };
     if let Some(version) = ssl.version {
         // SAFETY: `OpenSSL_version(0)` returns a static C string.
         println!("{:?}", unsafe { CStr::from_ptr(version(0)) });

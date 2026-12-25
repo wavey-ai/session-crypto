@@ -23,11 +23,14 @@ export AES_GCM_SIMD_RESIDUE_LONG=1
 # `lto = false` Cargo still does thin LTO among the units of one crate, so with
 # one unit there is none at all.
 #
-# Not here, because it does leave something: `opt-level` 1 and "s", and
+# Not here, because it does leave something: `opt-level` 1, "s" and "z", and
 # `lto = "off"` with more than one unit.
 #
 # On a Zen 3 `native` fails in `stack_moves.sh`: the AVX-512 open, which that CPU
-# cannot run, then has one move of 64 bytes of received ciphertext.
+# cannot run, then has one move of 64 bytes of received ciphertext. So it has with
+# the oldest compiler for x86-64-v3 at `opt-level` 2, which is not in the list
+# for that reason: it costs time where it crosses a page, and is no secret. The
+# residue test passes in both.
 builds="
 thin                $here
 thin-1-unit         $here    -                           CODEGEN_UNITS=1
@@ -37,12 +40,19 @@ no-lto              $here    -                           LTO=false
 no-lto-1-unit       $here    -                           LTO=false CODEGEN_UNITS=1
 frame-pointers      $here    -Cforce-frame-pointers=yes
 frame-pointers-fat  $here    -Cforce-frame-pointers=yes  LTO=fat
+v2                  $here    -Ctarget-cpu=x86-64-v2
+v2-fat              $here    -Ctarget-cpu=x86-64-v2      LTO=fat
 v3                  $here    -Ctarget-cpu=x86-64-v3
 v3-fat              $here    -Ctarget-cpu=x86-64-v3      LTO=fat
 native              $here    -Ctarget-cpu=native
 native-fat          $here    -Ctarget-cpu=native         LTO=fat
 overflow-checks     $here    -                           OVERFLOW_CHECKS=true
 opt-2               $here    -                           OPT_LEVEL=2
+opt-2-fat           $here    -                           OPT_LEVEL=2 LTO=fat
+opt-2-v3            $here    -Ctarget-cpu=x86-64-v3      OPT_LEVEL=2
+opt-2-fat-v2        $here    -Ctarget-cpu=x86-64-v2      OPT_LEVEL=2 LTO=fat
+opt-2-fat-v3        $here    -Ctarget-cpu=x86-64-v3      OPT_LEVEL=2 LTO=fat
+opt-2-fat-native    $here    -Ctarget-cpu=native         OPT_LEVEL=2 LTO=fat
 opt-2-fat-1-unit    $here    -                           OPT_LEVEL=2 LTO=fat CODEGEN_UNITS=1
 opt-2-no-lto        $here    -                           OPT_LEVEL=2 LTO=false
 oldest              $oldest
@@ -52,8 +62,11 @@ oldest-fat-1-unit   $oldest  -                           LTO=fat   CODEGEN_UNITS
 oldest-no-lto       $oldest  -                           LTO=false
 oldest-no-lto-1     $oldest  -                           LTO=false CODEGEN_UNITS=1
 oldest-no-lto-1-v3  $oldest  -Ctarget-cpu=x86-64-v3      LTO=false CODEGEN_UNITS=1
+oldest-v2           $oldest  -Ctarget-cpu=x86-64-v2
 oldest-native       $oldest  -Ctarget-cpu=native
 oldest-opt-2        $oldest  -                           OPT_LEVEL=2
+oldest-opt-2-fat    $oldest  -                           OPT_LEVEL=2 LTO=fat
+oldest-opt-2-fat-n  $oldest  -Ctarget-cpu=native         OPT_LEVEL=2 LTO=fat
 "
 
 look() { # name, compiler, flags or `-`, settings of the profile

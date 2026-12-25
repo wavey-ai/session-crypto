@@ -8,8 +8,9 @@
 //! made of bit `i` of every byte. In a plane, the 32-bit lane `r` is row `r` of
 //! the AES state, byte `c` of the lane its column `c`, and bit `b` of that byte
 //! belongs to block `b`. SubBytes is then a circuit of logical operations on
-//! whole planes, the one with 115 gates of Boyar and Peralta ("A depth-16
-//! circuit for the AES S-box", IACR ePrint 2011/332), here without its four
+//! whole planes, the one with 115 gates (32 AND, 83 XOR) of Boyar and Peralta ("A
+//! new combinational logic minimization technique with applications to
+//! cryptology", SEA 2010, IACR ePrint 2009/191), here without its four
 //! negations: those add the constant 0x63, which is added to the round keys
 //! instead. (Through ShiftRows and MixColumns, a state of 0x63 in every byte
 //! stays what it is.)
@@ -44,6 +45,16 @@ pub(crate) trait Plane: Copy + BitXor<Output = Self> + BitAnd<Output = Self> {
     fn rho2<const K: u32>(self) -> Self;
     /// `[r][c] <- [r][c+2r]`.
     fn last(self) -> Self;
+    /// [`sub_bytes`] on the planes.
+    #[inline(always)]
+    fn sub_bytes(s: &mut [Self; 8]) {
+        sub_bytes(s);
+    }
+    /// [`mix_columns`] on the planes.
+    #[inline(always)]
+    fn mix_columns<const K: u32>(s: &mut [Self; 8], key: &[Self; 8]) {
+        mix_columns::<Self, K>(s, key);
+    }
     /// The planes of eight blocks.
     fn pack(blocks: &[[u8; 16]; 8]) -> [Self; 8];
     /// The blocks of eight planes.
@@ -196,7 +207,13 @@ fn xtime<P: Plane>(t: &[P; 8]) -> [P; 8] {
 /// for round `i`.
 #[inline(always)]
 fn round<P: Plane, const K: u32>(s: &mut [P; 8], key: &[P; 8]) {
-    sub_bytes(s);
+    P::sub_bytes(s);
+    P::mix_columns::<K>(s, key);
+}
+
+/// MixColumns, with what is left of ShiftRows, and AddRoundKey.
+#[inline(always)]
+fn mix_columns<P: Plane, const K: u32>(s: &mut [P; 8], key: &[P; 8]) {
     let a = *s;
     let ra = a.map(P::rho::<K>);
     let mut t = a;
@@ -231,7 +248,7 @@ pub(crate) fn encrypt<P: Plane>(keys: &RoundKeys<P>, blocks: &mut [[u8; 16]; 8])
         round::<P, 0>(&mut s, &four[3]);
     }
     round::<P, 1>(&mut s, &keys[13]);
-    sub_bytes(&mut s);
+    P::sub_bytes(&mut s);
     add(&mut s, &keys[14]);
     P::unpack(&s.map(P::last), blocks);
 }
@@ -304,7 +321,11 @@ pub(crate) fn expand<P: Plane>(round_keys: &[[u8; 16]; 15], out: &mut RoundKeys<
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+/// The planes that this target uses.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 pub(crate) use sse2::V as Native;
 
 #[cfg(all(
@@ -315,43 +336,57 @@ pub(crate) use sse2::V as Native;
 pub(crate) use neon::V as Native;
 
 #[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ),
     all(
         target_arch = "aarch64",
         target_endian = "little",
         target_feature = "neon"
     )
 )))]
-pub(crate) use wide::Wide as Native;
+#[cfg_attr(target_pointer_width = "64", allow(unused_imports))]
+pub(crate) use integers::Native;
 
+/// The planes in integers, for targets without the vectors this module uses.
+#[cfg(not(any(
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ),
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )
+)))]
+mod integers {
+    #[cfg(not(target_pointer_width = "64"))]
+    pub(crate) use super::rows::Rows as Native;
+    #[cfg(target_pointer_width = "64")]
+    pub(crate) use super::wide::Wide as Native;
+}
+
+#[cfg(test)]
+pub(crate) use rows::Rows;
 #[cfg(test)]
 pub(crate) use wide::Wide;
 
-/// Planes in integers: for targets without the vectors this module uses, and
-/// for the tests everywhere.
-#[cfg_attr(
-    all(
-        not(test),
-        any(
-            all(target_arch = "x86_64", target_feature = "sse2"),
-            all(
-                target_arch = "aarch64",
-                target_endian = "little",
-                target_feature = "neon"
-            )
-        )
-    ),
-    allow(dead_code)
-)]
+/// A plane in one integer: for targets with 64-bit registers and without the
+/// vectors this module uses, and for the tests everywhere.
+#[cfg_attr(not(test), allow(dead_code, reason = "not every target uses it"))]
 mod wide {
     use super::Plane;
     use core::ops::{BitAnd, BitXor};
 
-    /// A plane in an integer: lane `r` is bits `32r..32r+32`. For targets without
-    /// vectors that this module uses, and for the tests everywhere.
+    /// A plane in an integer: lane `r` is bits `32r..32r+32`.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     #[repr(transparent)]
     pub(crate) struct Wide(u128);
+
+    // SAFETY: all zeroes are a value, which owns nothing.
+    unsafe impl secret_bytes::Plain for Wide {}
 
     impl BitXor for Wide {
         type Output = Self;
@@ -495,11 +530,165 @@ mod wide {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+/// A plane in four integers, one for each row: for targets with 32-bit registers
+/// and without the vectors this module uses, and for the tests everywhere.
+///
+/// The S-box is taken on one row after the other. With all rows at once there are
+/// four times as many values to keep as there are in one.
+#[cfg_attr(not(test), allow(dead_code, reason = "not every target uses it"))]
+mod rows {
+    use super::Plane;
+    use core::array::from_fn;
+    use core::ops::{BitAnd, BitXor};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(transparent)]
+    pub(crate) struct Rows([u32; 4]);
+
+    // SAFETY: all zeroes are a value, which owns nothing.
+    unsafe impl secret_bytes::Plain for Rows {}
+
+    impl BitXor for Rows {
+        type Output = Self;
+        #[inline(always)]
+        fn bitxor(self, o: Self) -> Self {
+            Rows(from_fn(|r| self.0[r] ^ o.0[r]))
+        }
+    }
+
+    impl BitAnd for Rows {
+        type Output = Self;
+        #[inline(always)]
+        fn bitand(self, o: Self) -> Self {
+            Rows(from_fn(|r| self.0[r] & o.0[r]))
+        }
+    }
+
+    /// Exchanges the bits of `b` at `m` with those of `a` at `m << n`.
+    #[inline(always)]
+    fn swap_move(x: &mut [u32; 8], a: usize, b: usize, n: u32, m: u32) {
+        let t = ((x[a] >> n) ^ x[b]) & m;
+        x[b] ^= t;
+        x[a] ^= t << n;
+    }
+
+    /// As `wide::transpose_bits`, on one row.
+    #[inline(always)]
+    fn transpose_bits(x: &mut [u32; 8]) {
+        for k in 0..4 {
+            swap_move(x, 2 * k, 2 * k + 1, 1, 0x5555_5555);
+        }
+        for (a, b) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
+            swap_move(x, a, b, 2, 0x3333_3333);
+        }
+        for k in 0..4 {
+            swap_move(x, k, k + 4, 4, 0x0f0f_0f0f);
+        }
+    }
+
+    impl Plane for Rows {
+        #[inline(always)]
+        fn rho<const K: u32>(self) -> Self {
+            Rows(from_fn(|r| self.0[(r + 1) % 4].rotate_right(8 * K)))
+        }
+
+        #[inline(always)]
+        fn rho2<const K: u32>(self) -> Self {
+            Rows(from_fn(|r| self.0[(r + 2) % 4].rotate_right(16 * K)))
+        }
+
+        #[inline(always)]
+        fn last(self) -> Self {
+            Rows(from_fn(|r| self.0[r].rotate_right(16 * (r as u32 % 2))))
+        }
+
+        #[inline(always)]
+        fn sub_bytes(s: &mut [Self; 8]) {
+            for r in 0..4 {
+                let mut row = from_fn(|i| s[i].0[r]);
+                super::sub_bytes(&mut row);
+                for (p, x) in s.iter_mut().zip(row) {
+                    p.0[r] = x;
+                }
+            }
+        }
+
+        /// The same formula a word at a time and in place: with whole planes the
+        /// compiler copies all of them from array to array.
+        #[inline(always)]
+        fn mix_columns<const K: u32>(s: &mut [Self; 8], key: &[Self; 8]) {
+            let t: [[u32; 4]; 8] = from_fn(|i| {
+                let a = &s[i].0;
+                from_fn(|r| a[r] ^ a[(r + 1) % 4].rotate_right(8 * K))
+            });
+            for i in 0..8 {
+                let a = s[i].0;
+                for r in 0..4 {
+                    // `t * x` in GF(2^8), as in `xtime`.
+                    let double = match i {
+                        0 => t[7][r],
+                        1 | 3 | 4 => t[i - 1][r] ^ t[7][r],
+                        _ => t[i - 1][r],
+                    };
+                    let others = t[i][(r + 2) % 4].rotate_right(16 * K);
+                    s[i].0[r] = a[(r + 1) % 4].rotate_right(8 * K) ^ others ^ double ^ key[i].0[r];
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn pack(blocks: &[[u8; 16]; 8]) -> [Self; 8] {
+            let mut planes = [Rows([0; 4]); 8];
+            for r in 0..4 {
+                let mut row = from_fn(|i| {
+                    let b = &blocks[i];
+                    u32::from_le_bytes([b[r], b[r + 4], b[r + 8], b[r + 12]])
+                });
+                transpose_bits(&mut row);
+                for (p, x) in planes.iter_mut().zip(row) {
+                    p.0[r] = x;
+                }
+            }
+            planes
+        }
+
+        #[inline(always)]
+        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]; 8]) {
+            for r in 0..4 {
+                let mut row = from_fn(|i| planes[i].0[r]);
+                transpose_bits(&mut row);
+                for (b, x) in blocks.iter_mut().zip(row) {
+                    [b[r], b[r + 4], b[r + 8], b[r + 12]] = x.to_le_bytes();
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn broadcast(block: &[u8; 16]) -> [Self; 8] {
+            // Bit `i` of each byte to all of it: a byte of 0 or 1 times 0xff has no
+            // carry into the next.
+            from_fn(|i| {
+                Rows(from_fn(|r| {
+                    let b = [block[r], block[r + 4], block[r + 8], block[r + 12]];
+                    ((u32::from_le_bytes(b) >> i) & 0x0101_0101) * 0xff
+                }))
+            })
+        }
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 mod sse2 {
-    //! The planes in SSE2 registers, which every x86-64 processor has.
+    //! The planes in SSE2 registers, which every x86-64 processor has, and every
+    //! x86 one that the usual 32-bit targets of Rust are for.
 
     use super::Plane;
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
     use core::ops::{BitAnd, BitXor};
 
@@ -514,8 +703,8 @@ mod sse2 {
         type Output = Self;
         #[inline(always)]
         fn bitxor(self, o: Self) -> Self {
-            // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-            // build (the module is compiled only then); pointers are to 16 bytes.
+            // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+            // only then); pointers are to 16 bytes.
             unsafe { V(_mm_xor_si128(self.0, o.0)) }
         }
     }
@@ -524,38 +713,38 @@ mod sse2 {
         type Output = Self;
         #[inline(always)]
         fn bitand(self, o: Self) -> Self {
-            // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-            // build (the module is compiled only then); pointers are to 16 bytes.
+            // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+            // only then); pointers are to 16 bytes.
             unsafe { V(_mm_and_si128(self.0, o.0)) }
         }
     }
 
     #[inline(always)]
     fn right8(x: __m128i) -> __m128i {
-        // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-        // build (the module is compiled only then); pointers are to 16 bytes.
+        // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+        // only then); pointers are to 16 bytes.
         unsafe { _mm_or_si128(_mm_srli_epi32::<8>(x), _mm_slli_epi32::<24>(x)) }
     }
 
     #[inline(always)]
     fn right16(x: __m128i) -> __m128i {
-        // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-        // build (the module is compiled only then); pointers are to 16 bytes.
+        // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+        // only then); pointers are to 16 bytes.
         unsafe { _mm_shufflehi_epi16::<0xB1>(_mm_shufflelo_epi16::<0xB1>(x)) }
     }
 
     #[inline(always)]
     fn right24(x: __m128i) -> __m128i {
-        // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-        // build (the module is compiled only then); pointers are to 16 bytes.
+        // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+        // only then); pointers are to 16 bytes.
         unsafe { _mm_or_si128(_mm_srli_epi32::<24>(x), _mm_slli_epi32::<8>(x)) }
     }
 
     /// Byte `4r + c` from byte `r + 4c`.
     #[inline(always)]
     fn transpose_bytes(x: __m128i) -> __m128i {
-        // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-        // build (the module is compiled only then); pointers are to 16 bytes.
+        // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+        // only then); pointers are to 16 bytes.
         unsafe {
             let a = _mm_unpacklo_epi8(x, _mm_srli_si128::<8>(x));
             _mm_unpacklo_epi8(a, _mm_srli_si128::<8>(a))
@@ -564,8 +753,8 @@ mod sse2 {
 
     #[inline(always)]
     fn swap_move<const N: i32>(a: &mut __m128i, b: &mut __m128i, m: __m128i) {
-        // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-        // build (the module is compiled only then); pointers are to 16 bytes.
+        // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+        // only then); pointers are to 16 bytes.
         unsafe {
             let t = _mm_and_si128(_mm_xor_si128(_mm_srli_epi64::<N>(*a), *b), m);
             *b = _mm_xor_si128(*b, t);
@@ -576,8 +765,8 @@ mod sse2 {
     /// As `super::transpose_bits`.
     #[inline(always)]
     fn transpose_bits(x: &mut [__m128i; 8]) {
-        // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-        // build (the module is compiled only then); pointers are to 16 bytes.
+        // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+        // only then); pointers are to 16 bytes.
         unsafe {
             let m1 = _mm_set1_epi8(0x55);
             let m2 = _mm_set1_epi8(0x33);
@@ -601,8 +790,8 @@ mod sse2 {
     impl Plane for V {
         #[inline(always)]
         fn rho<const K: u32>(self) -> Self {
-            // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-            // build (the module is compiled only then); pointers are to 16 bytes.
+            // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+            // only then); pointers are to 16 bytes.
             unsafe {
                 let x = _mm_shuffle_epi32::<0x39>(self.0);
                 V(match K % 4 {
@@ -616,8 +805,8 @@ mod sse2 {
 
         #[inline(always)]
         fn rho2<const K: u32>(self) -> Self {
-            // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-            // build (the module is compiled only then); pointers are to 16 bytes.
+            // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+            // only then); pointers are to 16 bytes.
             unsafe {
                 let x = _mm_shuffle_epi32::<0x4E>(self.0);
                 V(match K % 2 {
@@ -629,8 +818,8 @@ mod sse2 {
 
         #[inline(always)]
         fn last(self) -> Self {
-            // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-            // build (the module is compiled only then); pointers are to 16 bytes.
+            // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+            // only then); pointers are to 16 bytes.
             unsafe {
                 // Exchanges the two 16-bit halves of lanes 1 and 3.
                 V(_mm_shufflehi_epi16::<0xB4>(_mm_shufflelo_epi16::<0xB4>(
@@ -641,8 +830,8 @@ mod sse2 {
 
         #[inline(always)]
         fn pack(blocks: &[[u8; 16]; 8]) -> [Self; 8] {
-            // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-            // build (the module is compiled only then); pointers are to 16 bytes.
+            // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+            // only then); pointers are to 16 bytes.
             unsafe {
                 // SAFETY: each block is 16 readable bytes.
                 let mut x = blocks.map(|b| transpose_bytes(_mm_loadu_si128(b.as_ptr().cast())));
@@ -653,8 +842,8 @@ mod sse2 {
 
         #[inline(always)]
         fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]; 8]) {
-            // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-            // build (the module is compiled only then); pointers are to 16 bytes.
+            // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+            // only then); pointers are to 16 bytes.
             unsafe {
                 let mut x = planes.map(|p| p.0);
                 transpose_bits(&mut x);
@@ -666,8 +855,8 @@ mod sse2 {
 
         #[inline(always)]
         fn broadcast(block: &[u8; 16]) -> [Self; 8] {
-            // SAFETY: SSE2, which every x86-64 processor has, is enabled for the whole
-            // build (the module is compiled only then); pointers are to 16 bytes.
+            // SAFETY: SSE2 is enabled for the whole build (the module is compiled
+            // only then); pointers are to 16 bytes.
             unsafe {
                 // SAFETY: 16 readable bytes.
                 let x = transpose_bytes(_mm_loadu_si128(block.as_ptr().cast()));

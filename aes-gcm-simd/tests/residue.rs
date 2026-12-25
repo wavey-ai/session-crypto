@@ -9,17 +9,14 @@
 //!
 //! Run it with `cargo test --release -p aes-gcm-simd --test residue`. In a build
 //! with debug assertions, as by a plain `cargo test`, it only demands that no
-//! round key, power of the hash key or AES state is there: such a build keeps
-//! flags and addresses that differ from key to key, and after a refused open a
-//! word of the comparison of the tags.
+//! round key, power of the hash key, AES state or plaintext is there: such a
+//! build keeps flags and addresses that differ from key to key, and after a
+//! refused open a word of the comparison of the tags.
 //!
 //! Every kernel this CPU supports, `portable` included; with
 //! `AES_GCM_SIMD_KERNEL=<name>` only that one. `AES_GCM_SIMD_RESIDUE_LONG=1`
 //! takes every length to 300.
-#![cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    target_pointer_width = "64"
-))]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "support/reference.rs"]
 mod reference;

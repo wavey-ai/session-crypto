@@ -10,6 +10,11 @@
 //! the network has anyway, ciphertext and the tag of a genuine message, or an
 //! address. Whatever else differs was made from the key.
 //!
+//! What was made from the plaintext alone is the same with both keys. So each way
+//! to seal is also run twice with one key and two plaintexts. (When the two keys
+//! open one ciphertext, what comes out is two plaintexts, so that the first
+//! comparison sees those.)
+//!
 //! That finds a product of a power of the hash key with some ciphertext as well
 //! as the key itself. To say which it is, the stack is then searched for
 //!
@@ -24,8 +29,11 @@
 use super::reference::{ghash_product, table_entry, Aes256, Block};
 use super::stack::Stack;
 use aes_gcm_simd::{Aes256Gcm, Kernel};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::mem::MaybeUninit;
 use std::ops::Range;
+use std::pin::Pin;
 
 // ---------------------------------------------------------------------------
 // The search
@@ -66,53 +74,64 @@ fn found(stack: &[u8], secrets: &[&Secrets]) -> Vec<String> {
 }
 
 /// A key, and where on the heap it is.
-pub type Made = (Box<Aes256Gcm>, Range<usize>);
+pub type Made = (Pin<Box<Aes256Gcm>>, Range<usize>);
 
 fn made(kernel: Kernel, key: &[u8; 32]) -> Made {
     let key = Aes256Gcm::with_kernel(kernel, key).expect("a supported kernel");
-    let at = std::ptr::from_ref::<Aes256Gcm>(&key) as usize;
-    (key, at..at + size_of::<Aes256Gcm>())
+    let at = span(&*key);
+    (key, at)
+}
+
+/// Where in memory something is.
+fn span<T: ?Sized>(x: &T) -> Range<usize> {
+    let at = std::ptr::from_ref(x).addr();
+    at..at + size_of_val(x)
+}
+
+/// The bytes of a register, in which the stacks are compared: an address differs
+/// from another in all of one word and in nothing beside it.
+const WORD: usize = size_of::<usize>();
+
+fn word(bytes: &[u8]) -> usize {
+    usize::from_ne_bytes(bytes.try_into().unwrap())
 }
 
 /// What a call may leave although it is not the same with another key.
 struct Public {
-    words: HashSet<u64>,
-    /// Where the key and the `Made` that holds it are.
-    addresses: [Range<usize>; 2],
+    words: HashSet<usize>,
+    /// Where the things are that are not in one place for both calls.
+    places: Vec<Range<usize>>,
 }
 
 impl Public {
-    /// Every eight bytes in a row of `texts`, each padded with a block of
-    /// zeroes, in both byte orders; and addresses in `made`.
-    fn new(texts: &[&[u8]], made: &Made) -> Self {
+    /// Every word of `texts` at any offset, each text padded with a block of
+    /// zeroes, in both byte orders; and addresses in `places`.
+    fn new(texts: &[&[u8]], places: &[Range<usize>]) -> Self {
         let mut words = HashSet::from([0]);
         for text in texts {
             let padded = [text, &[0; 16][..]].concat();
-            for x in padded.windows(8) {
-                let x = u64::from_ne_bytes(x.try_into().unwrap());
+            for x in padded.windows(WORD).map(word) {
                 words.extend([x, x.swap_bytes()]);
             }
         }
-        let session = std::ptr::from_ref(made) as usize;
-        let addresses = [session..session + size_of::<Made>(), made.1.clone()];
-        Self { words, addresses }
+        let places = places.to_vec();
+        Self { words, places }
     }
 
-    fn has(&self, x: u64) -> bool {
-        self.words.contains(&x) || self.addresses.iter().any(|at| at.contains(&(x as usize)))
+    fn has(&self, x: usize) -> bool {
+        self.words.contains(&x) || self.places.iter().any(|at| at.contains(&x))
     }
 }
 
-/// How many quadwords of two stacks were made from the key and are not public,
-/// and how far the lowest is from the end of the stack.
+/// How many words of two stacks differ and are not public, and how far the lowest
+/// is from the end of the stack.
 fn secret_words(stacks: &[Vec<u8>; 2], public: &[Public; 2]) -> (usize, usize) {
-    let [a, b] = stacks.each_ref().map(|s| s.as_chunks::<8>().0);
+    let [a, b] = stacks.each_ref().map(|s| s.as_chunks::<WORD>().0);
     let (mut words, mut deepest) = (0, 0);
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        let explained = |x, p: &Public| p.has(u64::from_ne_bytes(x));
-        if x != y && !(explained(*x, &public[0]) && explained(*y, &public[1])) {
+        if x != y && !(public[0].has(word(x)) && public[1].has(word(y))) {
             words += 1;
-            deepest = deepest.max(8 * (a.len() - i));
+            deepest = deepest.max(WORD * (a.len() - i));
         }
     }
     (words, deepest)
@@ -200,6 +219,18 @@ fn most_secret(memory: &[u8], secrets: &Secrets) -> [u8; 256] {
     memory[best..best + 256].try_into().unwrap()
 }
 
+/// Every eight bytes in a row of a plaintext.
+fn plain_secrets(plain: &[u8]) -> Secrets {
+    let mut secrets = Secrets::new();
+    for x in plain.windows(8) {
+        let x = u64::from_ne_bytes(x.try_into().unwrap());
+        for x in [x, x.swap_bytes()] {
+            secrets.insert(x, "plaintext".to_owned());
+        }
+    }
+    secrets
+}
+
 /// The secrets of one message: every state of its AES blocks.
 fn message_secrets(aes: &Aes256, nonce: [u8; 12], len: usize) -> Secrets {
     let mut secrets = Secrets::new();
@@ -217,11 +248,11 @@ fn message_secrets(aes: &Aes256, nonce: [u8; 12], len: usize) -> Secrets {
 /// What one kind of call left.
 #[derive(Default)]
 struct Finds {
-    /// After how many calls there was something, a piece of the key, and an AES
-    /// state.
-    calls: [usize; 3],
+    /// After how many calls there was something, a piece of the key, an AES
+    /// state, and a piece of the plaintext.
+    calls: [usize; 4],
     /// What it was after the first of each.
-    first: [Option<String>; 3],
+    first: [Option<String>; 4],
 }
 
 /// What each kind of call left.
@@ -235,7 +266,7 @@ impl Left {
 
     /// Whether there was no secret among it that has a name.
     pub fn nothing_known(&self) -> bool {
-        self.0.values().all(|f| f.calls[1..] == [0, 0])
+        self.0.values().all(|f| f.calls[1..] == [0; 3])
     }
 
     fn note(&mut self, op: &'static str, len: usize, aad_len: usize, names: Vec<String>) {
@@ -244,8 +275,9 @@ impl Left {
         }
         let of_key = names.iter().any(|n| n.contains("key"));
         let state = names.iter().any(|n| n.contains("state"));
+        let plain = names.iter().any(|n| n.contains("plaintext"));
         let finds = self.0.entry(op).or_default();
-        for (i, there) in [true, of_key, state].into_iter().enumerate() {
+        for (i, there) in [true, of_key, state, plain].into_iter().enumerate() {
             if there {
                 finds.calls[i] += 1;
                 finds.first[i]
@@ -262,7 +294,8 @@ impl std::fmt::Display for Left {
         }
         for (op, finds) in &self.0 {
             write!(f, "\n  {op}:")?;
-            for (i, what) in ["anything", "of the key", "AES states"].iter().enumerate() {
+            let kinds = ["anything", "of the key", "AES states", "plaintext"];
+            for (i, what) in kinds.iter().enumerate() {
                 if let Some(first) = &finds.first[i] {
                     write!(
                         f,
@@ -276,7 +309,7 @@ impl std::fmt::Display for Left {
     }
 }
 
-/// Runs calls twice, once with each of two keys, and compares.
+/// Runs calls twice, once with each of two keys or two plaintexts, and compares.
 struct Twice<'a> {
     stack: Stack,
     made: &'a [Made; 2],
@@ -308,8 +341,30 @@ impl Twice<'_> {
             now = (&self.made[i], tags[i]);
             self.stack.after(position, || call(now.0, &now.1)).to_vec()
         });
-        let public = [0, 1].map(|i| Public::new(texts[i], &self.made[i]));
+        let public = [0, 1].map(|i| {
+            let made = &self.made[i];
+            Public::new(texts[i], &[span(made), made.1.clone()])
+        });
         names_of_rest(&stacks, &public, secrets)
+    }
+
+    /// What `call` leaves of one or the other of `things` that `public` does not
+    /// explain. `public` is asked after each call, outside of its stack.
+    fn run_with<T>(
+        &mut self,
+        things: [&T; 2],
+        secrets: &[&Secrets],
+        mut call: impl FnMut(&T),
+        mut public: impl FnMut(usize) -> Public,
+    ) -> Vec<String> {
+        let position = self.position();
+        let mut now = things[0];
+        let [a, b] = [0, 1].map(|i| {
+            now = things[i];
+            let stack = self.stack.after(position, || call(now)).to_vec();
+            (stack, public(i))
+        });
+        names_of_rest(&[a.0, b.0], &[a.1, b.1], secrets)
     }
 }
 
@@ -354,31 +409,37 @@ pub fn scan(kernel: Kernel, lens: &[usize], aad_lens: &[usize]) -> (usize, Left)
     });
     assert!(names.len() >= 8, "a copy of some of the key: {names:?}");
 
-    // Building a key, in a place of the caller's and on the heap. (Round keys
-    // 0 and 1 are the key itself, which the caller has.)
-    let of_setup: Secrets = of_key
-        .iter()
-        .filter(|(_, name)| !["round key 0", "round key 1"].contains(&name.as_str()))
-        .map(|(x, name)| (*x, name.clone()))
-        .collect();
-    let mut slot = Box::new(std::mem::MaybeUninit::<Aes256Gcm>::uninit());
+    // Building a key, in a place of the caller's and on the heap. This finds what
+    // the portable kernel makes of a key as well, its round keys in bitsliced
+    // form, and pieces of the key itself.
+    let slot = RefCell::new(Box::new(MaybeUninit::<Aes256Gcm>::uninit()));
+    let new = Cell::new(None);
+    let both: [&[u8; 32]; 2] = [&keys[0], &keys[1]];
     for _ in 0..4 {
-        let position = twice.position();
-        let mut built = false;
-        let stack = twice.stack.after(position, || {
-            built = Aes256Gcm::new_in(&mut slot, kernel, &keys[0]).is_some();
-        });
-        left.note("new_in", 0, 0, found(stack, &[&of_setup]));
-        assert!(built);
-        // SAFETY: `new_in` made a key there, which is dropped once.
-        unsafe { slot.assume_init_drop() };
-        let position = twice.position();
-        let mut new = None;
-        let stack = twice.stack.after(position, || {
-            new = Aes256Gcm::with_kernel(kernel, &keys[0]);
-        });
-        left.note("with_kernel", 0, 0, found(stack, &[&of_setup]));
-        assert!(new.is_some());
+        let names = twice.run_with(
+            both,
+            &[of_key],
+            |key| {
+                let made = Aes256Gcm::new_in(&mut slot.borrow_mut(), kernel, key).is_some();
+                assert!(made);
+            },
+            |i| {
+                // SAFETY: `new_in` made a key there, which is dropped once.
+                unsafe { slot.borrow_mut().assume_init_drop() };
+                Public::new(&[], &[span(both[i])])
+            },
+        );
+        left.note("new_in", 0, 0, names);
+        let names = twice.run_with(
+            both,
+            &[of_key],
+            |key| new.set(Aes256Gcm::with_kernel(kernel, key)),
+            |i| {
+                let made = new.take().expect("a supported kernel");
+                Public::new(&[], &[span(both[i]), span(&*made)])
+            },
+        );
+        left.note("with_kernel", 0, 0, names);
     }
 
     for (n, &len) in lens.iter().enumerate() {
@@ -422,6 +483,36 @@ pub fn scan(kernel: Kernel, lens: &[usize], aad_lens: &[usize]) -> (usize, Left)
             });
             note("seal", names);
             assert!(tag == tags[1] && out == sealed[1]);
+
+            // One key and two plaintexts: what was made of the plaintext alone.
+            // They differ in every byte.
+            if len > 0 {
+                let texts = [0x3Bu8, 0xC4]
+                    .map(|c| Vec::from_iter((0..len).map(|i| (i * 167 + i / 256 * 5) as u8 ^ c)));
+                let sealed = texts.each_ref().map(|text| seal(0, text));
+                let secrets = &[of_key, &plain_secrets(&texts[0])];
+                let places = texts.each_ref().map(|text| [span(text), span(&text[..])]);
+                let public = |i: usize| Public::new(&[&sealed[i].0, &sealed[i].1], &places[i]);
+                let names = twice.run_with(
+                    texts.each_ref(),
+                    secrets,
+                    |text| tag = made[0].0.seal(nonce, &aad, text, &mut out),
+                    public,
+                );
+                note("seal, two plaintexts", names);
+                assert!((&out, tag) == (&sealed[1].0, sealed[1].1));
+                let bufs = texts.each_ref().map(|text| RefCell::new(text.clone()));
+                let places = bufs.each_ref().map(|b| [span(b), span(&b.borrow()[..])]);
+                let public = |i: usize| Public::new(&[&sealed[i].0, &sealed[i].1], &places[i]);
+                let names = twice.run_with(
+                    bufs.each_ref(),
+                    secrets,
+                    |buf| tag = made[0].0.seal_in_place(nonce, &aad, &mut buf.borrow_mut()),
+                    public,
+                );
+                note("seal_in_place, two plaintexts", names);
+                assert!((&*bufs[1].borrow(), tag) == (&sealed[1].0, sealed[1].1));
+            }
 
             // One ciphertext for both to open: to the second key it is that of
             // another plaintext, and has another tag.
