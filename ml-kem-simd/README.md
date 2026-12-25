@@ -84,13 +84,13 @@ wants them kept from applications.
     25 December 2026 with AVX-512 (Zen 5) in nine builds and with AVX2 (Zen 3) in seven:
     optimisation levels 1, 2, 3, s and z, no, thin and fat LTO, two of them with Rust 1.92.
     It cannot follow a build with `target-cpu=native` on Zen 5: the compiler uses gathers
-    there, whose addresses are in vectors, and the test fails and says so. Of such builds
-    a reviewer compared all other addresses, and found the gathers that he read to have
-    constant distances.
+    there, whose addresses are in vectors, and the test fails and says so. Two such builds
+    were compared with another program, which looks at these vectors too, for nine
+    secrets: no difference.
   - `tools/memcheck.sh ml-kem-simd` follows the secrets themselves, with valgrind, in the
     kernels for AVX2 and in the portable ones.
-  - With NEON a reviewer has compared single steps on the M4, for five to ten secrets and
-    before the last changes. That is not a test here.
+  - With NEON every operation was compared in the same way on the M4, for four to six
+    secrets, in one build: no difference. That program is not here either.
 * **Divisions**: none, `tools/no_division.sh ml-kem-simd` (KyberSlash).
 * **The stack**: `tests/residue.rs`, and `src/tests/residue.rs` with every kernel. 16 kB are
   wiped. In the builds that were just named, and in two for `target-cpu=native`, something
