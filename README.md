@@ -69,8 +69,9 @@ The names are working names. Nothing here is published.
 release build, `cargo test --release`. `test_support::registers` does the same for the
 registers, where `secret_bytes::wipe_registers` is used.
 
-memcheck sees only code that valgrind can run, and valgrind (3.25) has no AVX-512, VAES
-or GFNI. For those kernels there is `test_support::trace`, which has the processor run
+memcheck sees only code that valgrind can run, and valgrind (3.25) has no AVX-512,
+SHA-NI, VAES or GFNI. It says nothing if one is left out: a test has to look at which
+kernels have run. For those there is `test_support::trace`, which has the processor run
 the compiled code one instruction after the other and compares the way it takes, the
 addresses and the flags at conditional jumps for a few secrets: see
 `x25519-simd/tests/trace.rs`. x86-64 Linux.
