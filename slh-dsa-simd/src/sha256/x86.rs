@@ -1,9 +1,19 @@
 //! The engines for x86-64.
+//!
+//! In the build for `tests/memcheck.rs` two of them use other functions with the names
+//! of those of `core::arch`, as valgrind lacks the instructions: see `stand_in.rs`.
 
 use super::lanes::Words;
 use super::native::Instructions;
 use super::{lanes, native, Chains, Engine, Lanes};
 use core::arch::x86_64::*;
+
+#[cfg(secret_bytes_memcheck)]
+use super::stand_in::{
+    __m512i, _mm512_add_epi32, _mm512_and_si512, _mm512_loadu_si512, _mm512_or_si512,
+    _mm512_set1_epi32, _mm512_sll_epi32, _mm512_srl_epi32, _mm512_storeu_si512, _mm512_xor_si512,
+    _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32,
+};
 
 /// Proof that the processor has AVX2: only [`Avx2::detect`] makes one.
 #[derive(Clone, Copy, Debug)]
@@ -26,13 +36,15 @@ impl Avx2 {
 
 impl Avx512 {
     pub fn detect() -> Option<Self> {
-        is_x86_feature_detected!("avx512f").then_some(Self(()))
+        (is_x86_feature_detected!("avx512f")
+            || cfg!(secret_bytes_memcheck) && is_x86_feature_detected!("avx2"))
+        .then_some(Self(()))
     }
 }
 
 impl ShaNi {
     pub fn detect() -> Option<Self> {
-        (is_x86_feature_detected!("sha")
+        ((is_x86_feature_detected!("sha") || cfg!(secret_bytes_memcheck))
             && is_x86_feature_detected!("sse4.1")
             && is_x86_feature_detected!("ssse3"))
         .then_some(Self(()))
@@ -40,12 +52,13 @@ impl ShaNi {
 }
 
 /// Defines the methods of [`Engine`], which are compiled for the instructions of
-/// the engine.
+/// the engine, or for those that stand in for them in the build for valgrind.
 macro_rules! engine {
-    ($engine:ident, $lanes:literal, $features:literal, $compress:expr, $chain:expr, $($one:expr)?) => {
+    ($engine:ident, $lanes:literal, $features:literal, $stand_in:literal, $compress:expr, $chain:expr, $($one:expr)?) => {
         impl Engine<$lanes> for $engine {
             fn compress(self, state: &mut Lanes<$lanes, 8>, block: &Lanes<$lanes, 16>) {
-                #[target_feature(enable = $features)]
+                #[cfg_attr(not(secret_bytes_memcheck), target_feature(enable = $features))]
+                #[cfg_attr(secret_bytes_memcheck, target_feature(enable = $stand_in))]
                 fn inner(e: $engine, state: &mut Lanes<$lanes, 8>, block: &Lanes<$lanes, 16>) {
                     $compress(e, state, block);
                 }
@@ -54,7 +67,8 @@ macro_rules! engine {
             }
 
             fn chain(self, seed: &[u32; 8], chains: &mut Chains<$lanes>, steps: u32) {
-                #[target_feature(enable = $features)]
+                #[cfg_attr(not(secret_bytes_memcheck), target_feature(enable = $features))]
+                #[cfg_attr(secret_bytes_memcheck, target_feature(enable = $stand_in))]
                 fn inner(e: $engine, seed: &[u32; 8], chains: &mut Chains<$lanes>, steps: u32) {
                     $chain(e, seed, chains, steps);
                 }
@@ -63,7 +77,8 @@ macro_rules! engine {
             }
 
             $(fn compress_one(self, state: &mut [u32; 8], block: &[u32; 16]) {
-                #[target_feature(enable = $features)]
+                #[cfg_attr(not(secret_bytes_memcheck), target_feature(enable = $features))]
+                #[cfg_attr(secret_bytes_memcheck, target_feature(enable = $stand_in))]
                 fn inner(e: $engine, state: &mut [u32; 8], block: &[u32; 16]) {
                     $one(e, state, block);
                 }
@@ -77,6 +92,7 @@ engine!(
     Avx2,
     8,
     "avx2",
+    "avx2",
     lanes::compress::<Of8, 8>,
     lanes::chain::<Of8, 8>,
 );
@@ -84,6 +100,7 @@ engine!(
     Avx512,
     16,
     "avx512f",
+    "avx2",
     lanes::compress::<Of16, 16>,
     lanes::chain::<Of16, 16>,
 );
@@ -91,6 +108,7 @@ engine!(
     ShaNi,
     2,
     "sha,sse4.1,ssse3",
+    "sse4.1,ssse3",
     native::compress,
     native::chain,
     native::compress_one
@@ -203,6 +221,7 @@ impl Words<16> for Of16 {
         Self(unsafe { _mm512_srl_epi32(self.0, _mm_cvtsi32_si128(n as i32)) })
     }
 
+    #[cfg(not(secret_bytes_memcheck))]
     #[inline(always)]
     fn so_far(self) -> Self {
         #[target_feature(enable = "avx512f")]
@@ -221,16 +240,19 @@ impl Words<16> for Of16 {
 
     // Any function of three bits is one instruction here. The number is the column
     // of results in its table, for `self` 11110000, `b` 11001100 and `c` 10101010.
+    #[cfg(not(secret_bytes_memcheck))]
     #[inline(always)]
     fn xor3(self, b: Self, c: Self) -> Self {
         // SAFETY: `self` is proof of AVX-512F.
         Self(unsafe { _mm512_ternarylogic_epi32::<0b1001_0110>(self.0, b.0, c.0) })
     }
+    #[cfg(not(secret_bytes_memcheck))]
     #[inline(always)]
     fn choose(self, yes: Self, no: Self) -> Self {
         // SAFETY: `self` is proof of AVX-512F.
         Self(unsafe { _mm512_ternarylogic_epi32::<0b1100_1010>(self.0, yes.0, no.0) })
     }
+    #[cfg(not(secret_bytes_memcheck))]
     #[inline(always)]
     fn majority(self, b: Self, c: Self) -> Self {
         // SAFETY: `self` is proof of AVX-512F.

@@ -13,6 +13,9 @@ mod native;
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 mod arm;
+#[cfg(all(target_arch = "x86_64", secret_bytes_memcheck))]
+#[allow(unsafe_code)]
+mod stand_in;
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 mod x86;

@@ -162,33 +162,37 @@ pub fn walk<E: Engine<L>, const L: usize>(
 ) {
     let mut chains = Chains::<L>::new();
     let mut waiting = (0..CHAINS).filter(|i| from[*i] < to[*i]);
-    // Which chain is in each lane, and how many steps are left.
-    let mut lanes = [None::<(usize, u32)>; L];
+    // Which chain is in each lane, and how many steps are left: none if the lane is
+    // empty. Not an `Option`: the compiler reads what would be in it before it asks
+    // whether there is anything, and that can be a word of a chain that was there.
+    let mut lanes = [(0, 0); L];
     loop {
-        for (l, now) in lanes.iter_mut().enumerate() {
-            if now.is_none() {
-                *now = waiting.next().map(|chain| {
-                    let mut address = *key;
-                    address.chain_or_height = chain as u32;
-                    address.step_or_index = u32::from(from[chain]);
-                    address.put_in(&mut chains, l);
-                    for (to, from) in chains.value.0.iter_mut().zip(values[chain]) {
-                        to[l] = from;
-                    }
-                    (chain, u32::from(to[chain] - from[chain]))
-                });
+        for (l, (chain, left)) in lanes.iter_mut().enumerate() {
+            if *left > 0 {
+                continue;
             }
+            let Some(next) = waiting.next() else {
+                break;
+            };
+            let mut address = *key;
+            address.chain_or_height = next as u32;
+            address.step_or_index = u32::from(from[next]);
+            address.put_in(&mut chains, l);
+            for (to, from) in chains.value.0.iter_mut().zip(values[next]) {
+                to[l] = from;
+            }
+            (*chain, *left) = (next, u32::from(to[next] - from[next]));
         }
-        let Some(steps) = lanes.iter().flatten().map(|(_, left)| *left).min() else {
+        let left = lanes.iter().map(|(_, left)| *left);
+        let Some(steps) = left.filter(|left| *left > 0).min() else {
             break;
         };
         engine.chain(&seed.0, &mut chains, steps);
-        for (l, now) in lanes.iter_mut().enumerate() {
-            if let Some((chain, left)) = now {
+        for (l, (chain, left)) in lanes.iter_mut().enumerate() {
+            if *left > 0 {
                 *left -= steps;
                 if *left == 0 {
                     values[*chain] = lane(&chains.value, l);
-                    *now = None;
                 }
             }
         }

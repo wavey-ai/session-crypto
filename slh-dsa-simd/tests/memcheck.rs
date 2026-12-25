@@ -1,9 +1,10 @@
 //! No branch and no address depends on the secret key, says valgrind. Run it with
 //! `tools/memcheck.sh slh-dsa-simd`; in a normal build there is nothing here.
 //!
-//! Valgrind has no AVX-512, so that engine is not among those that this sees. The
-//! rounds are the same source for all engines with one word in a lane, and what uses
-//! the engines is the same source for all.
+//! Valgrind has neither SHA-NI nor AVX-512. In this build other functions stand in for
+//! those instructions (`src/sha256/stand_in.rs`), so that all engines run, and with
+//! them everything that is compiled once for each. The real kernels of the two are for
+//! `tools/kernels.py`.
 #![cfg(secret_bytes_memcheck)]
 
 use secret_bytes::memcheck::{findings, is_secret, mark_public, mark_secret};
@@ -24,10 +25,27 @@ fn key() -> [u8; SECRET_KEY_LEN] {
     key
 }
 
+/// All engines, and not only those that valgrind says its processor has: one that is
+/// not there would not be missed.
+fn engines() -> Vec<Kernel> {
+    let engines: Vec<_> = Kernel::all().collect();
+    let names: Vec<_> = engines.iter().map(|e| format!("{e:?}")).collect();
+    let expected: &[&str] = if cfg!(target_arch = "x86_64") {
+        &["Avx512", "ShaNi", "Avx2", "Portable"]
+    } else {
+        &["ArmSha2", "Portable"]
+    };
+    assert!(
+        names.len() == expected.len() && names.iter().zip(expected).all(|(n, e)| n.starts_with(e)),
+        "{names:?}, not {expected:?}"
+    );
+    engines
+}
+
 #[test]
 fn keys() {
     let key = key();
-    for kernel in Kernel::all() {
+    for kernel in engines() {
         println!("{kernel:?}");
         let mut root = [0; 16];
         let found =
@@ -41,11 +59,7 @@ fn keys() {
 #[test]
 fn signatures() {
     let key = key();
-    for kernel in Kernel::all() {
-        // It would take five minutes. The keys above are nine tenths of it.
-        if matches!(kernel, Kernel::Portable(_)) {
-            continue;
-        }
+    for kernel in engines() {
         println!("{kernel:?}");
         let mut signature = [0; SIGNATURE_LEN];
         // The random bytes need not be known to anybody either.
