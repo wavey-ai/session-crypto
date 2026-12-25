@@ -13,7 +13,7 @@ use crate::sha256::{with_engine, Engine, Sha256};
 use crate::signature::{split_mut, LAYERS};
 use crate::tree::{fors_sign, xmss, Signer, HEIGHT};
 use crate::{verify, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SIGNATURE_LEN};
-use secret_bytes::{memcheck, with_clean_stack};
+use secret_bytes::{memcheck, wipe_registers, with_clean_stack};
 
 /// More of the stack than anything here needs, which is 26 kB with sixteen lanes:
 /// `tests/residue.rs` says if it is not. That is in optimised builds. In others it is
@@ -35,7 +35,8 @@ pub fn public_root(kernel: Kernel, seeds: &[u8; 48], root: &mut [u8; 16]) {
         };
         *root = bytes(xmss(signer, LAYERS as u8 - 1, 0, None));
     }
-    with_clean_stack::<STACK, _>(|| with_engine!(kernel, e => run(e, seeds, root)))
+    with_clean_stack::<STACK, _>(|| with_engine!(kernel, e => run(e, seeds, root)));
+    wipe_registers();
 }
 
 /// Signs a message in parts. `randomness` is `addrnd`, or `PK.seed` for the
@@ -81,6 +82,7 @@ pub fn sign(
     with_clean_stack::<STACK, _>(|| {
         with_engine!(kernel, e => run(e, key, message, randomness, signature));
     });
+    wipe_registers();
     memcheck::mark_public(signature);
 }
 
