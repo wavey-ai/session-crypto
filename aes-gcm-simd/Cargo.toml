@@ -1,6 +1,6 @@
 [package]
 name = "aes-gcm-simd"
-description = "AES-GCM (FIPS 197, SP 800-38D)"
+description = "AES-256-GCM (FIPS 197, SP 800-38D)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
