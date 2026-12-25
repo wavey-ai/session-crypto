@@ -4,7 +4,7 @@
 mod files;
 
 use files::{Ciphertext, DecapsulationKey as Dk, EncapsulationKey as Ek, Kem};
-use ml_kem_simd::{DecapsulationKey, EncapsulationKey, InvalidKey};
+use ml_kem_simd::{internal, DecapsulationKey, EncapsulationKey, InvalidKey};
 
 struct Library;
 
@@ -28,9 +28,9 @@ impl Kem for Library {
     fn encapsulate(&self, ek: &Ek, m: &[u8; 32]) -> Option<(Ciphertext, [u8; 32])> {
         let ek = EncapsulationKey::new(ek).ok()?;
         let (mut c, mut k) = ([0; 1088], [0; 32]);
-        ek.encapsulate_deterministic(m, &mut c, &mut k);
+        internal::encapsulate(&ek, m, &mut c, &mut k);
         let (mut c_2, mut k_2) = ([0; 1088], [0; 32]);
-        ek.expand().encapsulate_deterministic(m, &mut c_2, &mut k_2);
+        internal::encapsulate_expanded(&ek.expand(), m, &mut c_2, &mut k_2);
         assert_eq!((c, k), (c_2, k_2));
         Some((c, k))
     }
@@ -79,6 +79,70 @@ fn round_trips() {
         assert_ne!(decapsulate(&key, &c), k);
         assert_eq!(decapsulate(&key, &c), decapsulate(&read, &c));
     }
+}
+
+/// That all of the random bytes are used: `s`, `ρ` and `z` of a new key are new.
+/// `round_trips` would not notice, since `m` is new each time.
+#[test]
+fn every_part_of_a_new_key_is_new() {
+    let keys = [(); 4].map(|()| write(&DecapsulationKey::generate().unwrap()));
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[..i] {
+            // The transforms of `s` and `t`, and `ρ`, `H(ek)` and `z`. Eight equal bytes in
+            // the same place are no accident.
+            for at in (0..2400).step_by(8) {
+                assert_ne!(a[at..][..8], b[at..][..8], "bytes from {at} on");
+            }
+        }
+    }
+}
+
+/// Adds 3329 to a coefficient if it still fits 12 bits, which says the same in another way.
+fn add_modulus(bytes: &mut [u8], i: usize) -> bool {
+    let bytes = &mut bytes[i / 2 * 3..][..3];
+    let both = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+    let fits = both >> (12 * (i % 2)) & 0xFFF < 4096 - 3329;
+    let both = both + ((u32::from(fits) * 3329) << (12 * (i % 2)));
+    bytes.copy_from_slice(&both.to_le_bytes()[..3]);
+    fits
+}
+
+/// Section 7.3 has no check of the coefficients, and `ByteDecode_12` reduces them. What the
+/// documentation of `from_bytes` says of such keys.
+#[test]
+fn decapsulation_keys_that_are_not_reduced() {
+    let dk = write(&DecapsulationKey::from_seed(&[3; 64]));
+
+    // In the secret part.
+    let mut other = dk;
+    let n = (0..768)
+        .filter(|i| add_modulus(&mut other[..1152], *i))
+        .count();
+    assert!(n > 100);
+    let key = DecapsulationKey::from_bytes(&other).expect("the hash is right");
+    let ek = EncapsulationKey::new(key.encapsulation_key()).unwrap();
+    let (mut c, mut k) = ([0; 1088], [0; 32]);
+    ek.encapsulate(&mut c, &mut k).unwrap();
+    assert_eq!(decapsulate(&key, &c), k);
+    assert_eq!(write(&key), dk);
+    c[7] ^= 1;
+    let mut rejected = [0; 32];
+    keccak_simd::shake256(&[&dk[2368..], &c], &mut rejected);
+    assert_eq!(decapsulate(&key, &c), rejected);
+
+    // In the public part, which is hashed as it is.
+    let mut other = dk;
+    let n = (0..768)
+        .filter(|i| add_modulus(&mut other[1152..2304], *i))
+        .count();
+    assert!(n > 100);
+    let mut hash = [0; 32];
+    keccak_simd::sha3_256(&[&other[1152..2336]], &mut hash);
+    other[2336..2368].copy_from_slice(&hash);
+    let key = DecapsulationKey::from_bytes(&other).expect("the hash is right");
+    assert_eq!(key.encapsulation_key()[..], other[1152..2336]);
+    assert_eq!(write(&key), other);
+    assert!(EncapsulationKey::new(key.encapsulation_key()).is_err());
 }
 
 /// The hash check of section 7.3: any change to the public key or to its hash. A change

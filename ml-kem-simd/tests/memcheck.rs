@@ -3,7 +3,7 @@
 //! `src/tests/memcheck.rs` has the same for each set of kernels.
 #![cfg(secret_bytes_memcheck)]
 
-use ml_kem_simd::{DecapsulationKey, EncapsulationKey};
+use ml_kem_simd::{internal, DecapsulationKey, EncapsulationKey};
 use secret_bytes::memcheck::{findings, is_secret, mark_secret};
 
 #[test]
@@ -23,12 +23,12 @@ fn every_operation() {
             assert!(!is_secret(key.encapsulation_key()));
 
             let ek = EncapsulationKey::new(key.encapsulation_key()).unwrap();
-            ek.encapsulate_deterministic(&m, &mut c, &mut k);
+            internal::encapsulate(&ek, &m, &mut c, &mut k);
             assert!(is_secret(&k) && !is_secret(&c));
             key.decapsulate(&c, &mut ours);
             assert!(is_secret(&ours));
 
-            ek.expand().encapsulate_deterministic(&m, &mut c, &mut k);
+            internal::encapsulate_expanded(&ek.expand(), &m, &mut c, &mut k);
             assert!(is_secret(&k) && !is_secret(&c));
         });
         assert_eq!(found, 0, "seed {i}");

@@ -22,7 +22,8 @@ fn check<S: Copy>(what: &str, secrets: [S; 2], call: impl Fn(&S)) -> usize {
     );
     if !cfg!(debug_assertions) {
         assert_none(&left);
-        assert!(depth < STACK);
+        // Other compilers and other options need more: with room to spare.
+        assert!(depth * 3 / 2 < STACK, "{what}: {depth} bytes of {STACK}");
     }
     depth
 }
@@ -44,7 +45,9 @@ impl ForEach for Residue {
         let out = RefCell::new(Box::new(([0; 1088], [0; 32], [0; 2400])));
         let generate = |seed: &[u8; 64]| {
             let (ek, public, private) = &mut **key.borrow_mut();
-            kem::generate(b, seed, ek, public, private, &mut room.borrow_mut().0);
+            let room = &mut room.borrow_mut().0;
+            kem::derive(seed, room);
+            kem::generate(b, ek, public, private, room);
         };
         let keys = [[1; 64], [2; 64]].map(|seed| {
             generate(&seed);

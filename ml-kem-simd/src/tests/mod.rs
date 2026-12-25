@@ -2,7 +2,7 @@
 
 mod arithmetic;
 #[path = "../../tests/files/mod.rs"]
-mod files;
+pub(crate) mod files;
 #[cfg(secret_bytes_memcheck)]
 mod memcheck;
 #[cfg(all(
@@ -11,7 +11,7 @@ mod memcheck;
     not(miri)
 ))]
 mod residue;
-mod vectors;
+pub(crate) mod vectors;
 
 use crate::simd::Backend;
 

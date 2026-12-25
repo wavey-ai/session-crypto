@@ -5,7 +5,7 @@
 //! For exact instruction counts, two runs under `perf stat -e instructions:u` with
 //! different numbers of rounds, and the difference.
 
-use ml_kem_simd::{DecapsulationKey, EncapsulationKey};
+use ml_kem_simd::{internal, DecapsulationKey, EncapsulationKey};
 use std::cell::Cell;
 use std::hint::black_box;
 use std::time::Instant;
@@ -44,7 +44,7 @@ fn main() {
     let expanded = checked.each_ref().map(EncapsulationKey::expand);
     let received = expanded.each_ref().map(|ek| {
         let (mut c, mut k) = ([0; 1088], [0; 32]);
-        ek.encapsulate_deterministic(&m, &mut c, &mut k);
+        internal::encapsulate_expanded(ek, &m, &mut c, &mut k);
         c
     });
     let count = Cell::new(0);
@@ -64,11 +64,11 @@ fn main() {
         black_box(EncapsulationKey::new(black_box(&sent[next()])).expect("valid"));
     });
     run("encapsulate", &mut || {
-        checked[next()].encapsulate_deterministic(black_box(&m), &mut c, &mut k);
+        internal::encapsulate(&checked[next()], black_box(&m), &mut c, &mut k);
         black_box((&c, &k));
     });
     run("again encapsulate, expanded key", &mut || {
-        expanded[next()].encapsulate_deterministic(black_box(&m), &mut c, &mut k);
+        internal::encapsulate_expanded(&expanded[next()], black_box(&m), &mut c, &mut k);
         black_box((&c, &k));
     });
     run("decapsulate", &mut || {
@@ -83,7 +83,7 @@ fn main() {
     // and decapsulates.
     run("server", &mut || {
         let ek = EncapsulationKey::new(black_box(&sent[next()])).expect("valid");
-        ek.encapsulate_deterministic(black_box(&m), &mut c, &mut k);
+        internal::encapsulate(&ek, black_box(&m), &mut c, &mut k);
         black_box((&c, &k));
     });
     run("client", &mut || {

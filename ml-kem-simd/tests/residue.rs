@@ -6,10 +6,10 @@
     not(miri)
 ))]
 
-use ml_kem_simd::{DecapsulationKey, EncapsulationKey};
+use ml_kem_simd::{internal, DecapsulationKey, EncapsulationKey};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use test_support::residue::{assert_none, left_behind};
 
 /// Gives a key the same place each time, and leaves nothing on the stack: the C library
@@ -17,19 +17,28 @@ use test_support::residue::{assert_none, left_behind};
 struct OnePlace {
     place: UnsafeCell<Place>,
     is_free: AtomicBool,
+    /// How often it has been used.
+    times: AtomicUsize,
 }
 
+/// Room for the 10 kB of a key.
 #[repr(align(64))]
 #[allow(dead_code)] // by the compiler's account
-struct Place([u8; size_of::<DecapsulationKey>()]);
+struct Place([u8; 1 << 14]);
+
+fn is_a_key(layout: Layout) -> bool {
+    layout.align() == 64 && (8 << 10..=size_of::<Place>()).contains(&layout.size())
+}
 
 // SAFETY: who gets the pointer has set `is_free` to false, and nobody else has it.
 unsafe impl Sync for OnePlace {}
 
-// SAFETY: as the system's, but for one allocation at a time of exactly this layout.
+// SAFETY: as the system's, but for one allocation at a time that is aligned as the place
+// is and fits it.
 unsafe impl GlobalAlloc for OnePlace {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout == Layout::new::<DecapsulationKey>() && self.is_free.swap(false, SeqCst) {
+        if is_a_key(layout) && self.is_free.swap(false, SeqCst) {
+            self.times.fetch_add(1, SeqCst);
             self.place.get().cast()
         } else {
             // SAFETY: the caller's.
@@ -48,8 +57,9 @@ unsafe impl GlobalAlloc for OnePlace {
 
 #[global_allocator]
 static ALLOCATOR: OnePlace = OnePlace {
-    place: UnsafeCell::new(Place([0; size_of::<DecapsulationKey>()])),
+    place: UnsafeCell::new(Place([0; size_of::<Place>()])),
     is_free: AtomicBool::new(false),
+    times: AtomicUsize::new(0),
 };
 
 fn check<S: Copy>(what: &str, secrets: [S; 2], call: impl FnMut(&S)) {
@@ -80,10 +90,10 @@ fn nothing_secret_is_left_on_the_stack() {
         drop(DecapsulationKey::from_bytes(dk));
     });
     check("encapsulate", [[1; 32], [2; 32]], |m| {
-        ek.encapsulate_deterministic(m, &mut c, &mut k);
+        internal::encapsulate(&ek, m, &mut c, &mut k);
     });
     check("encapsulate, expanded key", [[1; 32], [2; 32]], |m| {
-        expanded.encapsulate_deterministic(m, &mut c, &mut k);
+        internal::encapsulate_expanded(&expanded, m, &mut c, &mut k);
     });
     // The second key rejects it.
     let received = c;
@@ -101,4 +111,16 @@ fn nothing_secret_is_left_on_the_stack() {
     check("generate", [(), ()], |()| {
         drop(DecapsulationKey::generate().unwrap());
     });
+    // Keys that are refused, for the hash or for what is hashed.
+    for at in [2340, 1200] {
+        let damaged = written.map(|mut dk| {
+            dk[at] ^= 1;
+            dk
+        });
+        check("from_bytes, refused", damaged, |dk| {
+            assert!(DecapsulationKey::from_bytes(dk).is_err());
+        });
+    }
+    // Two secrets for each, on four places of the stack.
+    assert!(ALLOCATOR.times.load(SeqCst) >= 6 * 8);
 }

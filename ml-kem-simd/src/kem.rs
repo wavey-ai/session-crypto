@@ -51,6 +51,7 @@ struct Noise {
 pub(crate) struct KeyRoom {
     /// `ρ || σ`.
     derived: [u8; 64],
+    z: [u8; 32],
     e: [Poly; K],
     w: Poly,
 }
@@ -207,29 +208,29 @@ impl<B: Backend> Plan for KeyGen<'_, B> {
     }
 }
 
-/// `ML-KEM.KeyGen_internal(d, z)`, algorithm 16, with `seed = d || z`.
-pub(crate) fn generate<B: Backend>(
-    b: B,
-    seed: &[u8; 64],
-    ek: &mut [u8; ENCAPSULATION_KEY_LEN],
-    public: &mut Public,
-    private: &mut Private,
-    room: &mut KeyRoom,
-) {
+/// The start of `ML-KEM.KeyGen_internal(d, z)`, algorithm 16, with `seed = d || z`:
+/// `(ρ, σ) = G(d || k)`.
+pub(crate) fn derive(seed: &[u8; 64], room: &mut KeyRoom) {
     let (d, z) = seed.split_at(32);
     sha3_512(&[d, &[K as u8]], &mut room.derived);
-    private.z.copy_from_slice(z);
-    generate_from(b, ek, public, private, room);
+    room.z.copy_from_slice(z);
 }
 
-/// The rest, after `(ρ, σ) = G(d || k)`, which is in `room.derived`.
-pub(crate) fn generate_from<B: Backend>(
+/// In place of [`derive`], with `ρ || σ` as it is given.
+pub(crate) fn set_derived(derived: &[u8; 64], z: &[u8; 32], room: &mut KeyRoom) {
+    room.derived.copy_from_slice(derived);
+    room.z.copy_from_slice(z);
+}
+
+/// The rest of `ML-KEM.KeyGen_internal`, after [`derive`].
+pub(crate) fn generate<B: Backend>(
     b: B,
     ek: &mut [u8; ENCAPSULATION_KEY_LEN],
     public: &mut Public,
     private: &mut Private,
     room: &mut KeyRoom,
 ) {
+    private.z.copy_from_slice(&room.z);
     // Best with 2, 4 and 8 lanes: `s` and `e` as late as the second row allows.
     const QUEUE: [Job; K * K + 2 * K] = {
         let mut jobs = [Job::Derive; K * K + 2 * K];
@@ -545,18 +546,4 @@ pub(crate) fn read<B: Backend>(
     // It has no check of the coefficients of this one either.
     public.expand(b, ek);
     public.h == h
-}
-
-#[cfg(test)]
-impl KeyRoom {
-    pub(crate) fn set_derived(&mut self, derived: &[u8; 64]) {
-        self.derived = *derived;
-    }
-}
-
-#[cfg(test)]
-impl Private {
-    pub(crate) fn set_z(&mut self, z: &[u8; 32]) {
-        self.z = *z;
-    }
 }

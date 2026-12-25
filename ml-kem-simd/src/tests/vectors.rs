@@ -8,11 +8,11 @@ use keccak_simd::{sha3_512, Shake128};
 use secret_bytes::Secret;
 use test_support::{data, hex};
 
-pub(super) struct With<B>(pub B);
+pub(crate) struct With<B>(pub B);
 
-pub(super) struct Key {
+pub(crate) struct Key {
     pub ek: EncapsulationKey,
-    public: Public,
+    pub public: Public,
     pub private: Secret<Private>,
 }
 
@@ -27,9 +27,10 @@ impl<B: Backend> With<B> {
         key
     }
 
-    pub(super) fn key_from_seed(&self, seed: &[u8; 64]) -> Key {
+    pub(crate) fn key_from_seed(&self, seed: &[u8; 64]) -> Key {
         self.key(|k, room| {
-            kem::generate(self.0, seed, &mut k.ek, &mut k.public, &mut k.private, room);
+            kem::derive(seed, room);
+            kem::generate(self.0, &mut k.ek, &mut k.public, &mut k.private, room);
         })
     }
 
@@ -43,25 +44,24 @@ impl<B: Backend> With<B> {
 
     fn key_from_derived(&self, derived: &[u8; 64], z: &[u8]) -> Key {
         self.key(|k, room| {
-            room.set_derived(derived);
-            k.private.set_z(z.try_into().unwrap());
-            kem::generate_from(self.0, &mut k.ek, &mut k.public, &mut k.private, room);
+            kem::set_derived(derived, z.try_into().unwrap(), room);
+            kem::generate(self.0, &mut k.ek, &mut k.public, &mut k.private, room);
         })
     }
 
-    fn write(&self, k: &Key) -> DecapsulationKey {
+    pub(crate) fn write(&self, k: &Key) -> DecapsulationKey {
         let mut dk = [0; 2400];
         kem::write(self.0, &k.ek, &k.public, &k.private, &mut dk);
         dk
     }
 
-    pub(super) fn encapsulate_to(&self, public: &Public, m: &[u8; 32]) -> (Ciphertext, [u8; 32]) {
+    pub(crate) fn encapsulate_to(&self, public: &Public, m: &[u8; 32]) -> (Ciphertext, [u8; 32]) {
         let (mut c, mut k) = ([0; 1088], [0; 32]);
         kem::encapsulate(self.0, public, m, &mut c, &mut k, &mut Secret::zeroed());
         (c, k)
     }
 
-    pub(super) fn decapsulate_with(&self, k: &Key, c: &Ciphertext) -> [u8; 32] {
+    pub(crate) fn decapsulate_with(&self, k: &Key, c: &Ciphertext) -> [u8; 32] {
         let mut out = [0; 32];
         let mut room = Secret::zeroed();
         kem::decapsulate(self.0, &k.public, &k.private, c, &mut out, &mut room);

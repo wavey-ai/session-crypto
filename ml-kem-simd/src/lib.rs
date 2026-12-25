@@ -27,16 +27,25 @@
 //!
 //! # What is secret
 //!
-//! Time and memory accesses do not depend on secrets: not on the decapsulation key,
-//! the message, the shared secret, or whether a ciphertext was accepted. They do
-//! depend on the matrix, which is public. Shared secrets are written to memory of the
-//! caller, who has to wipe it (`secret_bytes::Secret`); everything else is wiped here.
+//! Which instructions run and which memory they use does not depend on secrets: not on
+//! the decapsulation key, the message, the shared secret, or whether a ciphertext was
+//! accepted. It does depend on the matrix, which is public. That the instructions
+//! themselves take the same time for all operands is up to the processor: Arm promises
+//! it only while the bit `PSTATE.DIT` is set, which this crate does not do (see the
+//! README).
+//!
+//! Shared secrets are written to memory of the caller, who has to wipe it
+//! (`secret_bytes::Secret`); everything else in memory is wiped here. That includes the
+//! stack, in optimised builds: a build without optimisation needs more of it than is
+//! wiped, and leaves secrets there.
 //!
 //! A ciphertext that was not made for the key, or was changed, does not give an error
 //! but another secret, as the standard demands: that something is wrong shows when the
 //! first message cannot be decrypted.
 
 mod field;
+#[doc(hidden)]
+pub mod internal;
 mod kem;
 mod kernels;
 mod lanes;
@@ -60,8 +69,10 @@ pub const CIPHERTEXT_LEN: usize = 1088;
 /// Bytes of a shared secret.
 pub const SHARED_SECRET_LEN: usize = 32;
 
-/// More of the stack than the functions of `kem.rs` need: `tests/residue.rs`.
-const STACK: usize = 8192;
+/// More of the stack than the functions of `kem.rs` need, with room to spare for other
+/// compilers: `src/tests/residue.rs`. In the builds that were looked at the deepest was
+/// half of it, with `opt-level = "z"`.
+const STACK: usize = 16384;
 
 /// Runs an expression with the best that this processor has.
 macro_rules! with_backend {
@@ -116,6 +127,16 @@ impl std::error::Error for InvalidKey {}
 ///
 /// That check is cheap. The hashing is left to [`EncapsulationKey::encapsulate`],
 /// which does it anew each time: see [`EncapsulationKey::expand`].
+///
+/// The message of an encapsulation is always random. There is no way to choose it here,
+/// since whoever knows it knows the shared secret:
+///
+/// ```compile_fail,E0599
+/// # let key = ml_kem_simd::DecapsulationKey::generate().unwrap();
+/// # let key = ml_kem_simd::EncapsulationKey::new(key.encapsulation_key()).unwrap();
+/// # let (mut ciphertext, mut shared_secret) = ([0; 1088], [0; 32]);
+/// key.encapsulate_deterministic(&[0; 32], &mut ciphertext, &mut shared_secret);
+/// ```
 #[derive(Clone)]
 pub struct EncapsulationKey {
     bytes: [u8; ENCAPSULATION_KEY_LEN],
@@ -141,15 +162,19 @@ impl EncapsulationKey {
         &self.bytes
     }
 
-    /// Does the part of the work that is the same for every encapsulation, about half
-    /// of it.
+    /// Does the part of the work that is the same for every encapsulation, about three
+    /// quarters of it.
     #[must_use]
     pub fn expand(&self) -> Box<ExpandedEncapsulationKey> {
         let mut key = Box::new(ExpandedEncapsulationKey {
             public: Public::ZERO,
         });
-        with_backend!(b => key.public.expand(b, &self.bytes));
+        self.expand_to(&mut key.public);
         key
+    }
+
+    fn expand_to(&self, public: &mut Public) {
+        with_backend!(b => public.expand(b, &self.bytes));
     }
 
     /// Makes a shared secret, and the ciphertext from which the owner of the key gets
@@ -165,21 +190,8 @@ impl EncapsulationKey {
         shared_secret: &mut [u8; SHARED_SECRET_LEN],
     ) -> Result<(), RandomError> {
         with_random(ciphertext, shared_secret, |m, ciphertext, shared_secret| {
-            self.encapsulate_deterministic(m, ciphertext, shared_secret);
+            internal::encapsulate(self, m, ciphertext, shared_secret);
         })
-    }
-
-    /// `ML-KEM.Encaps_internal`: for tests with known answers. `m` has to be random and
-    /// secret, and must never be used twice.
-    pub fn encapsulate_deterministic(
-        &self,
-        m: &[u8; 32],
-        ciphertext: &mut [u8; CIPHERTEXT_LEN],
-        shared_secret: &mut [u8; SHARED_SECRET_LEN],
-    ) {
-        let mut public = Public::ZERO;
-        with_backend!(b => public.expand(b, &self.bytes));
-        encapsulate(&public, m, ciphertext, shared_secret);
     }
 }
 
@@ -203,16 +215,6 @@ impl ExpandedEncapsulationKey {
         with_random(ciphertext, shared_secret, |m, ciphertext, shared_secret| {
             encapsulate(&self.public, m, ciphertext, shared_secret);
         })
-    }
-
-    /// As [`EncapsulationKey::encapsulate_deterministic`].
-    pub fn encapsulate_deterministic(
-        &self,
-        m: &[u8; 32],
-        ciphertext: &mut [u8; CIPHERTEXT_LEN],
-        shared_secret: &mut [u8; SHARED_SECRET_LEN],
-    ) {
-        encapsulate(&self.public, m, ciphertext, shared_secret);
     }
 }
 
@@ -244,7 +246,12 @@ fn encapsulate(
 }
 
 /// A key pair. The secret part is wiped when it is dropped.
-pub struct DecapsulationKey {
+///
+/// It is a pointer to about 10 kB on the heap: who moves it moves the pointer, and leaves
+/// no copy of the key behind.
+pub struct DecapsulationKey(Box<Pair>);
+
+struct Pair {
     encapsulation_key: [u8; ENCAPSULATION_KEY_LEN],
     public: Public,
     private: Secret<Private>,
@@ -252,12 +259,13 @@ pub struct DecapsulationKey {
 
 impl DecapsulationKey {
     /// All zeroes, to be filled where it stays.
-    fn empty() -> Box<Self> {
-        Box::new(Self {
-            encapsulation_key: [0; ENCAPSULATION_KEY_LEN],
-            public: Public::ZERO,
-            private: Secret::zeroed(),
-        })
+    fn empty() -> Self {
+        // `Box::new` may make the value on the stack first, and copies what was there
+        // before to the gaps between the fields.
+        let pair = Box::<Pair>::new_zeroed();
+        // SAFETY: there are only integers in it, and arrays of them, for which all zeroes
+        // are a value.
+        Self(unsafe { pair.assume_init() })
     }
 
     /// Makes a new key pair.
@@ -265,7 +273,7 @@ impl DecapsulationKey {
     /// # Errors
     ///
     /// If the operating system has no random bytes.
-    pub fn generate() -> Result<Box<Self>, RandomError> {
+    pub fn generate() -> Result<Self, RandomError> {
         let mut seed = Secret::<[u8; SEED_LEN]>::zeroed();
         fill_random(&mut seed[..])?;
         Ok(Self::from_seed(&seed))
@@ -274,18 +282,22 @@ impl DecapsulationKey {
     /// The key pair that belongs to a seed `d || z`, always the same: `ML-KEM.KeyGen_internal`.
     /// The seed has to be random, and is as secret as the key.
     #[must_use]
-    pub fn from_seed(seed: &[u8; SEED_LEN]) -> Box<Self> {
+    pub fn from_seed(seed: &[u8; SEED_LEN]) -> Self {
+        Self::make(|room| kem::derive(seed, room))
+    }
+
+    /// A key from what `derive` writes to the room: see [`kem::generate`].
+    fn make(derive: impl FnOnce(&mut KeyRoom)) -> Self {
         let mut key = Self::empty();
-        let Self {
+        let Pair {
             encapsulation_key,
             public,
             private,
-        } = &mut *key;
+        } = &mut *key.0;
         let mut room = Secret::<KeyRoom>::zeroed();
         with_clean_stack::<STACK, _>(|| {
-            with_backend!(b => {
-                kem::generate(b, seed, encapsulation_key, public, private, &mut room);
-            });
+            derive(&mut room);
+            with_backend!(b => kem::generate(b, encapsulation_key, public, private, &mut room));
         });
         key
     }
@@ -293,17 +305,25 @@ impl DecapsulationKey {
     /// Reads a decapsulation key in the form of the standard, and does the checks of
     /// FIPS 203, section 7.3.
     ///
+    /// Those say nothing of the 12-bit numbers in the key, which should be less than 3329.
+    /// If some are not, they are taken modulo 3329, as the standard does, and the shared
+    /// secrets are right; other libraries may refuse such a key (OpenSSL 4.1 does).
+    /// `ML-KEM.KeyGen` never makes one. Of such a key [`write_bytes`](Self::write_bytes)
+    /// gives the secret part reduced, not as it was read, and if the numbers are in the
+    /// public part, [`EncapsulationKey::new`] refuses
+    /// [`encapsulation_key`](Self::encapsulation_key), as section 7.2 demands.
+    ///
     /// # Errors
     ///
     /// If the hash in it is not that of the encapsulation key in it. The length is part
     /// of the type.
-    pub fn from_bytes(bytes: &[u8; DECAPSULATION_KEY_LEN]) -> Result<Box<Self>, InvalidKey> {
+    pub fn from_bytes(bytes: &[u8; DECAPSULATION_KEY_LEN]) -> Result<Self, InvalidKey> {
         let mut key = Self::empty();
-        let Self {
+        let Pair {
             encapsulation_key,
             public,
             private,
-        } = &mut *key;
+        } = &mut *key.0;
         let mut room = Secret::<KeyRoom>::zeroed();
         let valid = with_clean_stack::<STACK, _>(|| {
             with_backend!(b => {
@@ -318,18 +338,22 @@ impl DecapsulationKey {
     }
 
     /// Writes the key in the form of the standard. A seed is shorter.
+    ///
+    /// These are the bytes that [`from_bytes`](Self::from_bytes) has read, unless there
+    /// were numbers in them that are not less than 3329: see there.
     pub fn write_bytes(&self, bytes: &mut [u8; DECAPSULATION_KEY_LEN]) {
+        let pair = &*self.0;
         with_clean_stack::<STACK, _>(|| {
             with_backend!(b => {
-                kem::write(b, &self.encapsulation_key, &self.public, &self.private, bytes);
+                kem::write(b, &pair.encapsulation_key, &pair.public, &pair.private, bytes);
             });
         });
     }
 
-    /// The public key, for the other side.
+    /// The public key, for the other side: as it was made, or as it was read.
     #[must_use]
     pub fn encapsulation_key(&self) -> &[u8; ENCAPSULATION_KEY_LEN] {
-        &self.encapsulation_key
+        &self.0.encapsulation_key
     }
 
     /// Gets the shared secret out of a ciphertext. If it is not one that was made for
@@ -340,10 +364,13 @@ impl DecapsulationKey {
         ciphertext: &[u8; CIPHERTEXT_LEN],
         shared_secret: &mut [u8; SHARED_SECRET_LEN],
     ) {
+        let Pair {
+            public, private, ..
+        } = &*self.0;
         let mut room = Secret::<DecapsulationRoom>::zeroed();
         with_clean_stack::<STACK, _>(|| {
             with_backend!(b => {
-                kem::decapsulate(b, &self.public, &self.private, ciphertext, shared_secret, &mut room);
+                kem::decapsulate(b, public, private, ciphertext, shared_secret, &mut room);
             });
         });
     }

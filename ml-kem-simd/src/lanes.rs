@@ -1,6 +1,6 @@
 //! The hashing of ML-KEM, several inputs at once.
 //!
-//! Most of the time goes into Keccak: 42 permutations for a key pair, 44 for an
+//! Most of the time goes into Keccak: 43 permutations for a key pair, 44 for an
 //! encapsulation, and as many for a decapsulation if the matrix is not kept. Of
 //! those, 9 are one long hash (of the encapsulation key, or of the ciphertext) in
 //! which each block has to wait for the one before. While that runs in one lane,
