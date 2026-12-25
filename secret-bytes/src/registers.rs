@@ -12,6 +12,9 @@
 ///
 /// It is a few dozen instructions that each zero a register, of which there are none in
 /// the source: the `asm!` blocks are empty and ask for zeroes in registers that they name.
+/// `asm!` cannot name one of them, the mask register `k0` of AVX-512. There the compiler
+/// is asked for a mask that is zero, and takes the first register that is free, which is
+/// that one: `tests/registers.rs` finds out whether it was.
 /// SVE registers above their lowest 128 bits are left alone, as nothing here uses them,
 /// and so are those that a function gives back as it found them: what is in there is the
 /// caller's.
@@ -28,6 +31,7 @@ mod x86_64 {
     use core::arch::asm;
     use core::arch::x86_64::{
         __m128i, __m256i, __m512i, _mm256_setzero_si256, _mm512_setzero_si512,
+        _mm512_test_epi32_mask,
     };
 
     #[inline(always)]
@@ -57,6 +61,18 @@ mod x86_64 {
     #[target_feature(enable = "avx512f")]
     fn avx512() {
         let zero: __m512i = _mm512_setzero_si512();
+        // `k0`. What writes a mask register clears all of its 64 bits.
+        let mut vector = zero;
+        // SAFETY: there is no instruction in it, only a comment. It keeps the compiler
+        // from knowing the mask without asking the processor.
+        unsafe {
+            asm!("/* {0} */", inout(zmm_reg) vector, options(nomem, nostack, preserves_flags));
+        }
+        let mask = u64::from(_mm512_test_epi32_mask(vector, vector));
+        // SAFETY: as above. It keeps the compiler from leaving out the mask.
+        unsafe {
+            asm!("/* {0} */", in(reg) mask, options(nomem, nostack, preserves_flags));
+        }
         zeroes!(zero => "zmm0" "zmm1" "zmm2" "zmm3" "zmm4" "zmm5" "zmm6" "zmm7"
             "zmm8" "zmm9" "zmm10" "zmm11" "zmm12" "zmm13" "zmm14" "zmm15"
             "zmm16" "zmm17" "zmm18" "zmm19" "zmm20" "zmm21" "zmm22" "zmm23"
