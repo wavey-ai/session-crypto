@@ -116,7 +116,9 @@ for c in "$@"; do
       done
     done
   elif [ -e "$c/tests/residue.rs" ]; then
-    for level in s z; do
+    # And one with little optimisation keeps values in registers that no other does:
+    # ml-dsa-simd left two bytes there after signing (26 December 2026).
+    for level in 1 s z; do
       CARGO_PROFILE_RELEASE_OPT_LEVEL=$level CARGO_PROFILE_RELEASE_LTO=off \
         CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/opt_$level \
         residue_tests "$c"
