@@ -24,7 +24,8 @@ done
 # On AArch64 Linux the compiler uses x18, which other systems keep for themselves: a
 # secret was left there, and only a build for that target showed it (25 December 2026).
 # Its tests of the stack and the registers, under qemu-user, where the tools are here.
-arm=aarch64-unknown-linux-gnu
+arm_target=aarch64-unknown-linux-gnu
+arm=$arm_target
 if command -v qemu-aarch64 > /dev/null && command -v aarch64-linux-gnu-gcc > /dev/null &&
   [ -d "$(rustc --print sysroot)/lib/rustlib/$arm/lib" ]; then
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
@@ -50,6 +51,52 @@ if [ -n "$old" ]; then
   CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/msrv step cargo "+$old" test --quiet --release "${packages[@]}"
 else
   echo "== SKIPPED: Rust 1.92 is not installed here"
+fi
+
+# Rust 1.92 again, in builds for processors that have the instructions of the kernels. It
+# loses `#[inline(never)]` next to `#[target_feature]`, and in such builds nothing else keeps
+# a function from being inlined: blake3-simd left words of every short hash on the stack, and
+# with one codegen unit those of the kernel of `derive_two` (26 December 2026). The nightly
+# does not do that. All crates in one build for each processor, and the builds side by side,
+# each with a directory of its own.
+residue=()
+for c in "$@"; do
+  if [ "$c" != test-support ] && [ -e "$c/tests/residue.rs" ]; then residue+=(--package "$c"); fi
+done
+if [ -n "$old" ] && [ ${#residue[@]} -gt 0 ]; then
+  names=() pids=()
+  # A name, the processor, LTO, the codegen units, and what else cargo gets.
+  start() {
+    local name=$1 cpu=$2 lto=$3 units=$4; shift 4
+    local dir=${CARGO_TARGET_DIR:-target}/msrv_$name
+    mkdir -p "$dir"
+    names+=("$name")
+    RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=$cpu" CARGO_PROFILE_RELEASE_LTO=$lto \
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$units CARGO_TARGET_DIR=$dir \
+      cargo "+$old" test --quiet --release --no-fail-fast "$@" "${residue[@]}" --test residue \
+      > "$dir/log" 2>&1 &
+    pids+=($!)
+  }
+  start native native thin 16
+  if grep -qw avx2 /proc/cpuinfo 2> /dev/null; then start v3 x86-64-v3 fat 1; fi
+  # There NEON is in every build, so that this one needs no processor of its own.
+  if [ -n "$arm" ] && [ -d "$(rustc "+$old" --print sysroot)/lib/rustlib/$arm/lib" ]; then
+    start arm generic fat 1 --target "$arm"
+  else
+    echo "== SKIPPED: the residue tests with Rust 1.92 for $arm_target"
+  fi
+  failed=
+  for i in "${!pids[@]}"; do
+    log=${CARGO_TARGET_DIR:-target}/msrv_${names[$i]}/log
+    if wait "${pids[$i]}"; then
+      echo "== residue tests with Rust 1.92, ${names[$i]}: $(grep -c '^test result: ok' "$log") programs, all right"
+    else
+      failed=yes
+      echo "== residue tests with Rust 1.92, ${names[$i]}: FAILED"
+      cat "$log"
+    fi
+  done
+  [ -z "$failed" ]
 fi
 for c in "$@"; do
   [ "$c" = test-support ] && continue

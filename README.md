@@ -56,6 +56,11 @@ audited. The names are working names. Nothing here is on crates.io.
 - The work of a public function that handles secrets goes into
   `with_clean_stack::<N, _>(|| ...)`, with `N` a little more than the deepest that it
   gets. `tests/residue.rs` shows whether that is enough, for the build it runs in.
+- A function that must have a frame of its own, because its caller wipes what is below it or
+  because it is the wipe, has `#[inline(never)]` and no `#[target_feature]`. If it needs
+  instructions that not every processor has, it calls a second function that has the
+  features. Rust 1.92 loses the one attribute next to the other: see "Frames" in
+  `blake3-simd/src/kernels/mod.rs`.
 - Where something that was made from a secret becomes public (a public key, a
   ciphertext, the answer to "start again?"), `memcheck::mark_public` or
   `Mask::declassify` says so, and a comment says why that is all right.
@@ -78,6 +83,11 @@ tests once more in a build for `x86-64-v4` where the processor has AVX-512, and 
 `aarch64-unknown-linux-gnu` under qemu-user where qemu, the cross linker and that
 standard library are installed; elsewhere it says SKIPPED. Each of the two found
 something that no other build showed (25 December 2026).
+
+It also runs `tests/residue.rs` with Rust 1.92 in builds for processors that have the
+instructions of the kernels: for the machine's own and for `x86-64-v3`, and for AArch64
+under qemu-user, side by side. There `blake3-simd` left something that no other build
+showed (26 December 2026).
 
 memcheck sees only code that valgrind can run, and valgrind (3.25) has no AVX-512,
 SHA-NI, VAES or GFNI. It says nothing if one is left out: a test has to look at which
