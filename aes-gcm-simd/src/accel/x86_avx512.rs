@@ -186,7 +186,9 @@ unsafe fn first_bytes(n: usize) -> __mmask64 {
 ///
 /// A header of 16 or 24 bytes, as wavey-rt has them, is loaded eight bytes at a
 /// time: the masked load would wait if the caller has only just written it, with
-/// more than one store ([`Backend::x_load_header`]).
+/// more than one store ([`Backend::x_load_header`]). An empty slice need not point
+/// to memory, and a load of which the mask takes nothing would still look for the
+/// page: hundreds of cycles if there is none.
 ///
 /// # Safety
 ///
@@ -203,6 +205,7 @@ unsafe fn load_header(p: *const u8, n: usize) -> __m512i {
                 _mm_loadl_epi64(p.add(16).cast()),
             )),
             16 => _mm512_zextsi128_si512(load_halves(p)),
+            0 => _mm512_setzero_si512(),
             _ => _mm512_maskz_loadu_epi8(first_bytes(n), p.cast()),
         }
     }
@@ -675,17 +678,22 @@ unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
     // out every byte from `rem` on, and masked loads and stores do not access
     // what is left out; the pointers are made with `wrapping_add` because the
     // last vector may start up to 15 bytes after `rem`. All loads come before
-    // the first store.
+    // the first store. Of an empty message, which need not point to memory, there
+    // is neither: the masks would keep them from a fault, but not from the
+    // hundreds of cycles it takes to find that there is no page.
     unsafe {
         let last_at = BYTES * (V - 1);
         let last_mask = first_bytes(rem.saturating_sub(last_at));
         // Not used if `V == 1`.
         let prev_mask = first_bytes(rem + BYTES - last_at);
+        let empty = V == 1 && rem == 0;
 
         let mut data = [_mm512_setzero_si512(); V];
         for (j, d) in data.iter_mut().enumerate() {
             let p = src.wrapping_add(BYTES * j);
-            *d = if j + 1 == V {
+            *d = if empty {
+                _mm512_setzero_si512()
+            } else if j + 1 == V {
                 _mm512_maskz_loadu_epi8(last_mask, p.cast())
             } else if j + 2 == V {
                 _mm512_maskz_loadu_epi8(prev_mask, p.cast())
@@ -716,7 +724,9 @@ unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
                 _mm512_storeu_si512(p.cast(), *v);
             } else {
                 let m = if j + 1 == V { last_mask } else { prev_mask };
-                _mm512_mask_storeu_epi8(p.cast(), m, *v);
+                if !empty {
+                    _mm512_mask_storeu_epi8(p.cast(), m, *v);
+                }
                 // GHASH pads the ciphertext with zeroes.
                 *v = _mm512_maskz_mov_epi8(m, *v);
             }
