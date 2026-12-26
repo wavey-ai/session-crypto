@@ -15,6 +15,7 @@ anything that matters until somebody has.
 | [aes-gcm-simd](aes-gcm-simd) | AES-256-GCM (FIPS 197, SP 800-38D) | done |
 | [ml-dsa-simd](ml-dsa-simd) | ML-DSA-65 (FIPS 204) | done |
 | [slh-dsa-simd](slh-dsa-simd) | SLH-DSA-SHA2-128s (FIPS 205) | done |
+| [blake3-simd](blake3-simd) | BLAKE3: hash, keyed hash, derivation of keys | done |
 | [test-support](test-support) | vector files, what is left on the stack; for tests only | done |
 
 "Done" means written, tested against the official vectors, and reviewed by us; not

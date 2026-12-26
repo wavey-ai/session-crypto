@@ -132,6 +132,38 @@ pub fn deeper_than_wiped(wiped: usize, mut call: impl FnMut()) -> Option<usize> 
     Some(deeper)
 }
 
+/// How much of the stack was wiped at the end of `call`, by itself and by what it has called:
+/// from the deepest byte that was written up to the highest `least` zeroes in a row. `None`
+/// if there are not as many.
+///
+/// This is for a function that wipes its own part of the stack after another, further down,
+/// has wiped what that needed. [`deeper_than_wiped`] finds the zeroes of the other, too, and
+/// says nothing about whether those of the function itself are enough. If they are, they
+/// reach down to the others, and it is more in all than what the other wipes: by the frames
+/// between the two, at least.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+pub fn wiped_in_all(least: usize, mut call: impl FnMut()) -> Option<usize> {
+    const PAINT: u8 = 0xA5;
+    // As in `deeper_than_wiped`.
+    call();
+    let mut stack = crate::stack::Stack::new();
+    let mut all = usize::MAX;
+    for position in 0..4 {
+        let after = stack.after_on(PAINT, position, &mut call);
+        let deepest = after.iter().position(|b| *b != PAINT)?;
+        let mut zeroes = 0;
+        let highest = after.iter().rposition(|b| {
+            zeroes = if *b == 0 { zeroes + 1 } else { 0 };
+            zeroes == least
+        })?;
+        all = all.min(highest + least - deepest);
+    }
+    Some(all)
+}
+
 /// What `secret_bytes::wipe_stack` itself uses below the bytes that it wipes, at the most:
 /// the address that `memset` returns to, and room to align it.
 pub const OF_THE_WIPE: usize = 64;

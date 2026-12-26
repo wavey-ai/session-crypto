@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ $# = 0 ]; then
-  set -- secret-bytes keccak-simd ml-kem-simd x25519-simd aes-gcm-simd ml-dsa-simd slh-dsa-simd test-support
+  set -- secret-bytes keccak-simd ml-kem-simd x25519-simd aes-gcm-simd ml-dsa-simd slh-dsa-simd blake3-simd test-support
 fi
 packages=(); for c in "$@"; do packages+=(--package "$c"); done
 step() { echo "== $*"; "$@"; }
