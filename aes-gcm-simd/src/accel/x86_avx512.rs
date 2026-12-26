@@ -749,7 +749,10 @@ unsafe fn short<const V: usize, const OPEN: bool>(
         let (aad_bits, bits) = bit_lengths(aad.len(), len);
         let lengths = Generic::x_from_limbs(aad_bits, bits);
         let blocks = aad.len().div_ceil(16) + len.div_ceil(16) + 1;
-        let x = reverse(load_header(aad.as_ptr(), aad.len()));
+        // Without the pin the compiler puts what follows into each branch of
+        // `load_header` in some builds (full LTO for Zen 5), and a seal of 160 bytes
+        // takes 5 to 8 cycles more.
+        let x = pin_zmm(reverse(load_header(aad.as_ptr(), aad.len())));
         let mut sums = Sums::zero();
         sums.mul(
             _mm512_inserti32x4::<3>(x, lengths),
