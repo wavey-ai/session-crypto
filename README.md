@@ -32,7 +32,11 @@ audited. The names are working names. Nothing here is on crates.io.
 - **Constant time**: no branch, no address and no division depends on a secret, in
   the compiled code. Lengths are public.
 - **Nothing is left**: secrets are wiped, also on the stack of functions that have
-  returned.
+  returned. Not everywhere in the processor's registers: after a call, `aes-gcm-simd`
+  leaves 12 to 160 words there that depend on the key, and `ml-kem-simd` some too, the
+  shared secret among them (measured on 26 December 2026). They last until something
+  else uses the registers. A signal or a panic at that moment can write them to memory.
+  A program that minds calls `secret_bytes::wipe_registers()` after its last call.
 - Inputs from the network are checked as the standard says. What fails, fails
   closed.
 - Rust 1.92, no nightly features, though the pinned compiler is the nightly of
