@@ -178,9 +178,10 @@ processor passes a store that is still on its way to the cache on to a later loa
 only if that one store covers all of the load. Otherwise the load waits, and with a
 small packet everything else soon waits for it. So the kernels with AES for x86-64
 and x86 load associated data eight bytes at a time (`vaes-vpclmulqdq-avx512`: if it
-is 16 or 24 bytes long; other lengths take one masked load). It takes both sides:
-**write the header in words of eight bytes, or copy it in one piece; do not write it
-field by field, nor change a byte of it afterwards, right before the call.**
+is 16 or 24 bytes long; other lengths take one masked load, and none if it is
+empty). It takes both sides: **write the header in words of eight bytes, or copy it in
+one piece; do not write it field by field, nor change a byte of it afterwards, right
+before the call.**
 
 Cycles per call on Zen 5 (EPYC 9845), one call after another on 64 datagrams in
 turn, 24 bytes of associated data; the median of eight builds (thin and full LTO, 1
@@ -191,20 +192,36 @@ changed in one byte, as wavey-rt did at 7aaa962, and one load of 16 bytes or mor
 
 | before → after | 160 bytes | 1316 bytes |
 |---|---|---|
-| `vaes-vpclmulqdq-avx512`, seal | 163 (163..166) → 83 (81..84) | 409 (406..412) → 324 (322..351) |
-| `vaes-vpclmulqdq-avx512`, open | 82 (81..82) → 64 (62..65) | 304 (294..311) → 284 (272..294) |
+| `vaes-vpclmulqdq-avx512`, seal | 164 (163..166) → 82 (80..83) | 409 (406..412) → 325 (322..328) |
+| `vaes-vpclmulqdq-avx512`, open | 82 (81..83) → 65 (63..73) | 304 (295..311) → 284 (273..295) |
 | `vaes-vpclmulqdq-avx2`, seal | 235 (232..238) → 158 (154..161) | 593 (590..595) → 523 (521..525) |
 | `vaes-vpclmulqdq-avx2`, open | 154 (150..156) → 117 (114..120) | 490 (487..494) → 475 (471..476) |
 | `aesni`, seal | 269 (266..272) → 193 (189..196) | 981 (968..992) → 911 (898..924) |
 | `aesni`, open | 170 (167..174) → 148 (143..154) | 871 (854..885) → 859 (842..872) |
 
-With a header that was written long before, the two versions differ by less than two
-cycles. Between other work, which the processor goes on with while the load waits,
-the gain is smaller: 0 to 20 cycles for a seal and none that could be measured for an
-open. In a whole wavey-rt engine with 512 sessions, sending a datagram of 160 bytes
-took 1,393 cycles (1,344 to 1,418) before and 1,366 (1,318 to 1,394) after, less in
-each of eight builds; 1,657 and 1,651 with 1,316 bytes, which is no difference, and
-receiving did not become cheaper either.
+With a header that was written long before, the loads of eight bytes gain nothing and
+cost little: over eight builds (four of them with shuffled functions) the median
+difference was between 1 cycle less and 2 more for each kind of call of the two
+`vaes-vpclmulqdq` kernels with 160 or 1316 bytes and a header of 16 or 24, and in no
+single build more than 3 more.
+Between other work, which the processor goes on with while the load waits, the gain is
+smaller: 18 to 23 cycles for a seal, but none for the AVX-512 seal of 160 bytes (60
+before and 63 after, 55 to 69 in single builds), and none that could be measured for
+an open.
+
+**In a whole wavey-rt engine the gain is 1 to 3% of the cycles for sending, and all of
+it comes from the caller's half**, the header in words. With 512 sessions, eight
+builds, 12 runs each, median and range of the builds:
+
+| cycles per datagram sent | 160 bytes | 1316 bytes |
+|---|---|---|
+| header field by field, this crate at a479b62 | 1392 (1306..1427) | 1693 (1593..1746) |
+| header in words, this crate at a479b62 | 1343 (1275..1379) | 1643 (1565..1724) |
+| header in words, loads of eight bytes | 1366 (1283..1385) | 1665 (1569..1702) |
+
+The last line is lower than the first in seven of the eight builds, for either size, and
+than the second in three and four of them: between those two the layout of the code
+decides, by up to 100 cycles either way. Receiving did not become cheaper.
 
 The portable kernel against RustCrypto `aes-gcm` 0.11 with its portable code (`--cfg
 aes_backend="soft" --cfg polyval_backend="soft"`), in place, built in a throw-away

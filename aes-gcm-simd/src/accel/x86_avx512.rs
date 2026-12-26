@@ -25,7 +25,8 @@
 //!   hundreds of cycles for each such load or store on Zen 5, and again on the
 //!   next call, because the masked access does not bring the page in. It takes
 //!   a buffer that ends less than 64 bytes before such a page: at the end of a
-//!   mapping, or in fresh memory of which the next page is still unused.
+//!   mapping, or in fresh memory of which the next page is still unused. An empty
+//!   slice, which may point to no memory, is not accessed at all.
 //!
 //!   A load also waits, some 30 cycles, if it covers several stores that are
 //!   still in flight: bytes copied into place just before the call. Loading 48
