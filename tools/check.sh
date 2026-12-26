@@ -127,7 +127,7 @@ for c in "$@"; do
       echo "== SKIPPED: $c leaves something on the stack without LTO in several codegen units (its README says so); one unit instead"
     fi
     CARGO_PROFILE_RELEASE_LTO=off CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/no_lto \
-      step env ${units[@]+"${units[@]}"} cargo test --quiet --release --package "$c" --test 'residue*'
+      step env ${units[@]+"${units[@]}"} cargo test --quiet --release --package "$c" --test residue
   fi
   if [ ! -e "$c/tests/residue.rs" ]; then
     :
