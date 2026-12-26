@@ -56,6 +56,11 @@ audited. The names are working names. Nothing here is on crates.io.
 - The work of a public function that handles secrets goes into
   `with_clean_stack::<N, _>(|| ...)`, with `N` a little more than the deepest that it
   gets. `tests/residue.rs` shows whether that is enough, for the build it runs in.
+- A wipe must not be the last thing in a function that has a large frame. The compiler gives
+  up the frame first and then jumps to the wipe, whose zeroes come too far up. `wipe_stack`
+  and `with_clean_stack` see to that themselves. A function with a wipe of its own has
+  `#[inline(never)]`, or it becomes a part of a caller with any frame. The tests for it use
+  `test_support::residue::after_a_table`.
 - A function that must have a frame of its own, because its caller wipes what is below it or
   because it is the wipe, has `#[inline(never)]` and no `#[target_feature]`. If it needs
   instructions that not every processor has, it calls a second function that has the
@@ -84,10 +89,10 @@ tests once more in a build for `x86-64-v4` where the processor has AVX-512, and 
 standard library are installed; elsewhere it says SKIPPED. Each of the two found
 something that no other build showed (25 December 2026).
 
-It also runs `tests/residue.rs` with Rust 1.92 in builds for processors that have the
-instructions of the kernels: for the machine's own and for `x86-64-v3`, and for AArch64
-under qemu-user, side by side. There `blake3-simd` left something that no other build
-showed (26 December 2026).
+It also runs them with Rust 1.92 in builds for processors that have the instructions of the
+kernels: for the machine's own (`opt-level` 2) and for `x86-64-v3`, and for AArch64 under
+qemu-user, side by side. There `blake3-simd` and `keccak-simd` left something that no
+other build in that script showed (26 December 2026).
 
 memcheck sees only code that valgrind can run, and valgrind (3.25) has no AVX-512,
 SHA-NI, VAES or GFNI. It says nothing if one is left out: a test has to look at which
