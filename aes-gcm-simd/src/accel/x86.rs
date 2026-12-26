@@ -391,6 +391,21 @@ define_pin!(pin_ymm, __m256i, ymm_reg, "avx");
 #[cfg(target_arch = "x86_64")]
 define_pin!(pin_zmm, __m512i, zmm_reg, "avx512f");
 
+/// Loads the 16 bytes at `p` as two times eight: see [`Backend::x_load_header`].
+/// Without the pin the compiler makes one load of the two.
+///
+/// # Safety
+///
+/// SSE2; `p` valid for reads of 16 bytes.
+#[inline(always)]
+pub(super) unsafe fn load_halves(p: *const u8) -> __m128i {
+    // SAFETY: the bytes `p .. p + 8` and `p + 8 .. p + 16`, at any alignment.
+    unsafe {
+        let low = pin_xmm(_mm_loadl_epi64(p.cast()));
+        _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(low), p.add(8).cast()))
+    }
+}
+
 /// Round key `r` in every lane.
 ///
 /// # Safety
@@ -960,6 +975,12 @@ macro_rules! block_methods {
         unsafe fn x_load(p: *const u8) -> __m128i {
             // SAFETY: the caller guarantees 16 readable bytes; unaligned load.
             unsafe { _mm_loadu_si128(p.cast()) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_load_header(p: *const u8) -> __m128i {
+            // SAFETY: the caller guarantees 16 readable bytes.
+            unsafe { load_halves(p) }
         }
 
         #[inline(always)]
