@@ -63,13 +63,11 @@ fn with_clean_stack_cleans_up_after_a_closure() {
         wipe_stack::<1024>();
     });
     assert!(left.len() >= 4 * 9);
-    let left = left_behind(SECRETS, |s| out = with_clean_stack::<1024, _>(|| work(s)));
-    // The answer itself may be left: one byte. What is next to it in its word is
-    // the same for both secrets.
-    for l in &left {
-        let [a, b] = l.bytes;
-        assert_eq!((a[0], b[0], &a[1..]), (0x5A, 0xC3, &b[1..]), "{left:?}");
-    }
+    // The answer goes through a reference, as the documentation says it should. As the
+    // result of the closure it is one byte in a register, with whatever is in the bits above:
+    // three more bytes of the secret, when Rust 1.92 builds for size and x86-64-v3.
+    let left = left_behind(SECRETS, |s| with_clean_stack::<1024, _>(|| out = work(s)));
+    assert!(left.is_empty(), "{left:?}");
     assert_eq!(out, 0xC3);
 }
 
