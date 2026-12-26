@@ -9,6 +9,7 @@
 use ml_kem_simd::{internal, DecapsulationKey, EncapsulationKey};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
+use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use test_support::registers::left_in_registers;
 use test_support::residue::{assert_none, left_behind};
@@ -47,7 +48,9 @@ unsafe impl GlobalAlloc for OnePlace {
         }
     }
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        if at == self.place.get().cast() {
+        // Hidden from the compiler: it may take for granted that what comes from an allocator
+        // is not a `static`, and then this is never so (Rust 1.92, `opt-level = "s"`).
+        if black_box(at) == self.place.get().cast() {
             self.is_free.store(true, SeqCst);
         } else {
             // SAFETY: it is from the system then.
@@ -153,8 +156,8 @@ fn nothing_secret_is_left() {
     });
     drop(kept);
     check("from_bytes, the key moved and dropped", written, |dk| {
-        let key = std::hint::black_box(DecapsulationKey::from_bytes(dk).unwrap());
-        drop(std::hint::black_box(key));
+        let key = black_box(DecapsulationKey::from_bytes(dk).unwrap());
+        drop(black_box(key));
     });
     // Two secrets for each, on four places of the stack, for the stack and the registers.
     assert!(ALLOCATOR.times.load(SeqCst) >= 11 * 16);

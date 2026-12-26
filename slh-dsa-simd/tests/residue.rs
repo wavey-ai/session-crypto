@@ -70,6 +70,9 @@ fn check_but_for<S: Copy>(
     fine: impl Fn(&Left) -> bool,
     mut call: impl FnMut(&S),
 ) {
+    // The first time in a thread the C library sets up a heap for it, which leaves other
+    // addresses on the stack than later: two words, in a build for x86-64-v3 without LTO.
+    call(&secrets[0]);
     let stack = left_behind(secrets, &mut call);
     let registers = left_in_registers(secrets, &mut call);
     for (place, mut left) in [("stack", stack), ("registers", registers)] {
