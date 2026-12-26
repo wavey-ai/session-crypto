@@ -86,6 +86,19 @@ What a call does with its input:
 - Stack: every function overwrites what it needed when it is done: 1 kB after a chain, after
   `derive_two` and after a small piece for a `Hasher`, 2 to 18 kB after more. A build for size needs up to twice as much as one for
   speed, and that is what is wiped.
+- For that, kernels and wipes have to be functions of their own in the machine code. Until 26 December
+  2026 they were not in every build: Rust 1.92 loses `#[inline(never)]` on a function that also has
+  `#[target_feature]`, and with `-C target-cpu=x86-64-v3`, `x86-64-v4` or `native` it put wipes into
+  their callers, and in one codegen unit the kernel of `derive_two` too. Then 3 to 23 words of 64 bits
+  that depend on the key or the input stayed on the stack after a hash of up to 130 bytes, and 40
+  after `derive_two` (these counted when the wipes were repaired and the kernel was not). Now the attribute is on functions without features, which call the others: see
+  "Frames" in `src/kernels/mod.rs`. The compiler of this repository, the nightly of 23 December 2026,
+  does not have this fault. A call of a kernel and one of a wipe are a jump longer each where the
+  program is built for any x86-64. That costs up to 3 cycles (Zen 5, EPYC 9845, 26 December 2026, core
+  cycles, medians of 24 to 36 rounds in four layouts of the program): `keyed_hash` of 47 bytes 250.8
+  [250.2, 255.6] before and 252.3 [251.3, 260.6] after with the nightly, 251.2 and 250.5 with Rust
+  1.92; `derive_two` 267.4 and 268.6 with the nightly, 265.8 and 268.2 with Rust 1.92. With
+  `target-cpu=native` and from 130 bytes on nothing was to be seen.
 - Registers: every kernel ends with zeroes in all registers that it need not restore, `x18` of
   AArch64 Linux included. The C library's `memcpy` leaves data in the vector registers from 16 on
   where there is AVX-512; so the functions that use it end with `secret_bytes::wipe_registers`.
@@ -96,6 +109,10 @@ What a call does with its input:
   that is a secret, when it has just been made and when it has been dropped. It finds nothing in release
   builds with thin LTO, without LTO, with `opt-level` `s` and `z`, and for the machine's own processor
   with thin and with fat LTO, on Zen 3 and Zen 5; nor under qemu for AArch64 in the first four.
+  Since then (26 December 2026) it finds nothing in 48 builds for x86-64 with `opt-level` 3, run on
+  Zen 5: Rust 1.92 and the nightly, `x86-64`, `x86-64-v3`, `x86-64-v4` and `native`, thin, fat and
+  no LTO, 1 and 16 codegen units; nor in 36 for AArch64 under qemu, all with 16 units: the same
+  compilers, `generic`, `neoverse-n1` and `apple-m1`, the three kinds of LTO, `opt-level` 3 and `s`.
   It says nothing about other compilers or profiles: run it with yours.
 - An unoptimised build leaves secrets on the stack. A program that has debug builds with keys that
   matter needs this in its `Cargo.toml`:
