@@ -73,15 +73,19 @@ libraries.
 | sign | 85.6 M (85.4 M to 94.6 M) | 942.2 M (938.7 M to 947.8 M) | 533.6 M (532.3 M to 555.3 M) |
 | verify | 236,718 (236,547 to 237,258) | 982,657 (980,986 to 1,082,031) | 556,705 (554,973 to 674,000) |
 
-On a Zen 3 (EPYC 7713), where this crate uses SHA-NI, 20 rounds. That machine was shared and
-busy, so its cycles are only an indication: the least and the most of a number are up to 1.3
-times apart. Medians, cycles / instructions:
+On a Zen 3 (EPYC 7713), where this crate uses SHA-NI, 24 rounds, at commit `5b1abee`. That
+machine was shared and busy, so its cycles are only an indication: the least and the most of
+a number are up to 1.1 times apart. The instructions hardly vary. Medians, cycles /
+instructions:
 
 | | slh-dsa-simd | fips205 | slh-dsa-blood |
 |---|---|---|---|
-| make a key | 24.8 M / 51.7 M | 139.6 M / 219.7 M | 90.9 M / 154.8 M |
-| sign | 190.6 M / 401.4 M | 1,094.3 M / 1,712.9 M | 699.7 M / 1,183.7 M |
-| verify | 242,488 / 495,342 | 1,157,589 / 1,791,999 | 746,372 / 1,259,039 |
+| make a key | 20.0 M / 51.7 M | 121.7 M / 219.7 M | 79.4 M / 154.8 M |
+| sign | 156.0 M / 401.4 M | 944.5 M / 1,712.9 M | 606.3 M / 1,183.7 M |
+| verify | 198,218 / 495,342 | 982,164 / 1,791,999 | 631,428 / 1,259,038 |
+
+With `target-cpu=native` there this crate takes 2 to 4% more cycles and the others 1 to 7%
+fewer. This crate still has the fewest in every row.
 
 What is not the same work:
 

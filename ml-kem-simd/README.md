@@ -102,7 +102,7 @@ wants them kept from applications.
   and in two for `target-cpu=native`, something secret went 3.8 to 6.4 kB deep; with an
   earlier keccak-simd (`7fde3b1`) it was 8.2 kB once, in a build for size by Rust 1.92. The
   test fails if there is not half as much again to spare. `tools/check.sh` also runs it for
-  `s` and `z`.
+  1, `s` and `z`.
 * **Freed memory**: `tests/freed.rs`. A key that was read, moved, used, made or refused
   leaves nothing that depends on the secret.
 
@@ -177,19 +177,24 @@ this crate takes as many cycles as here, but libcrux only 44 to 70% of them, pac
 | decapsulate, key in bytes | 22,223 (22,116 to 22,469) |  | 49,607 (49,412 to 50,703) | 246,658 (244,448 to 250,069) | 70,824 (70,415 to 72,270) |
 | decapsulate, key kept ready | 11,052 (10,995 to 11,438) | 22,849 (22,700 to 24,134) | 39,919 (39,625 to 40,761) | 226,007 (224,654 to 228,402) | 60,883 (60,606 to 62,329) |
 
-On a Zen 3 (EPYC 7713), where the kernels are those for AVX2, 20 rounds. That machine was
-shared and busy, so its cycles are only an indication: the least and the most of a number
-are up to 2.0 times apart. Medians, cycles / instructions:
+On a Zen 3 (EPYC 7713), where the kernels are those for AVX2, 24 rounds, at commit
+`5b1abee`. That machine was shared and busy, so its cycles are only an indication: the least
+and the most of a number are up to 2.0 times apart. The instructions hardly vary. Medians,
+cycles / instructions:
 
 | | ml-kem-simd | libcrux, unpacked | libcrux | fips203 | ml-kem-blood |
 |---|---|---|---|---|---|
-| make a key, and both as bytes | 48,090 / 109,878 |  | 122,189 / 217,154 | 315,571 / 793,946 | 123,155 / 279,286 |
-| make a key, kept ready | 45,629 / 107,628 | 113,324 / 204,708 |  |  |  |
-| check a public key | 325 / 867 |  | 6,992 / 15,543 | 8,091 / 25,786 | 524 / 1,631 |
-| encapsulate to a key in bytes | 41,559 / 96,008 |  | 120,509 / 226,389 | 363,470 / 903,113 | 141,348 / 303,174 |
-| encapsulate, key kept ready | 12,635 / 27,948 | 33,524 / 61,278 | 111,584 / 210,200 | 333,395 / 876,376 | 122,971 / 302,513 |
-| decapsulate, key in bytes | 58,354 / 134,576 |  | 140,716 / 282,088 | 477,312 / 1,183,574 | 167,931 / 368,271 |
-| decapsulate, key kept ready | 27,466 / 64,523 | 61,601 / 132,126 | 119,586 / 221,595 | 419,110 / 1,098,040 | 137,547 / 326,898 |
+| make a key, and both as bytes | 30,989 / 109,878 |  | 93,397 / 217,154 | 206,079 / 793,946 | 81,430 / 279,286 |
+| make a key, kept ready | 29,972 / 107,628 | 85,614 / 204,708 |  |  |  |
+| check a public key | 195 / 867 |  | 4,720 / 15,543 | 4,932 / 25,786 | 434 / 1,631 |
+| encapsulate to a key in bytes | 28,001 / 96,008 |  | 87,575 / 226,389 | 240,079 / 903,113 | 89,638 / 303,174 |
+| encapsulate, key kept ready | 8,740 / 27,948 | 24,617 / 61,278 | 82,044 / 210,200 | 216,221 / 876,376 | 78,213 / 302,513 |
+| decapsulate, key in bytes | 37,948 / 134,576 |  | 98,678 / 282,088 | 306,277 / 1,183,574 | 102,247 / 368,271 |
+| decapsulate, key kept ready | 18,219 / 64,523 | 40,903 / 132,126 | 85,684 / 221,595 | 274,771 / 1,098,040 | 88,180 / 326,898 |
+
+With `target-cpu=native` there this crate takes as many cycles as without (12% fewer to check a
+public key), and libcrux 53 to 86% of them, packed or not. This crate still has the fewest
+in every row. The nearest is libcrux at making a key, with 1.6 times as many.
 
 What is not the same work:
 
@@ -200,8 +205,8 @@ What is not the same work:
 * This crate wipes its working memory, the stack below it and the registers. The others wipe
   their working memory or parts of it; we have seen nothing in them that wipes registers.
 * Keys in bytes are checked by all as FIPS 203 asks. libcrux does that in a call of its own,
-  so that it decodes the key twice. ml-kem-blood also refuses numbers in a private key that
-  are not less than 3329.
+  so that it decodes the key twice. ml-kem-blood and fips203 also refuse a private key with
+  numbers that are not less than 3329, which the standard does not ask for.
 * The random bytes of the operating system are not in these numbers.
 
 On an Apple M4 (NEON, SHA-3), measured on 25 December 2026 on a Mac that was busy with other

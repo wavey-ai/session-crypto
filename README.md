@@ -33,11 +33,22 @@ audited. The names are working names. Nothing here is on crates.io.
 - **Constant time**: no branch, no address and no division depends on a secret, in
   the compiled code. Lengths are public.
 - **Nothing is left**: secrets are wiped, also on the stack of functions that have
-  returned. The processor's registers are zeroed too at the end of a call that handles
-  secrets, on x86-64 and AArch64, in all crates but one: `aes-gcm-simd` leaves 12 to 160
-  words there that depend on the key (measured on 26 December 2026). They last until
-  something else uses the registers. A signal or a panic at that moment can write them to
-  memory. A program that minds calls `secret_bytes::wipe_registers()` after its last call.
+  returned. On x86-64 and AArch64 nothing secret is left in the processor's registers
+  either when a call of `x25519-simd`, `ml-kem-simd`, `ml-dsa-simd`, `slh-dsa-simd` or
+  `blake3-simd` has returned. The other three crates leave something there (counted on
+  26 December 2026, in one build each for x86-64, x86-64-v4 and AArch64 under qemu):
+  - `aes-gcm-simd` 6 to 151 words of 64 bits that depend on the key, after a key was made
+    or a message sealed; some of them are ciphertext or the tag;
+  - `keccak-simd` up to 9 words: pieces of the input itself after `absorb` and `start`, and
+    pieces of the output after most functions that give some;
+  - `secret-bytes` pieces of what it copies, compares, selects or looks up: these functions
+    are small and mostly become a part of the one that calls them.
+
+  They last until something else uses the registers. A signal or a panic at that moment can
+  write them to memory. A program that minds calls `secret_bytes::wipe_registers()` after
+  its last call of these three; the five crates above do that themselves. And whoever
+  returns or moves a value that holds a secret, a `blake3_simd::Hasher` with a key for
+  example, may leave pieces of it, on the stack and in registers.
 - Inputs from the network are checked as the standard says. What fails, fails
   closed.
 - Rust 1.92, no nightly features, though the pinned compiler is the nightly of

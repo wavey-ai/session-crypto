@@ -85,8 +85,9 @@ with AVX-512, and one on AArch64 (Apple M4). They differ only in what is public:
 attempts at signing there were and, in one build, how the hint was written. Left out of
 that record are the samplers and the writing of the hint, whose branches are public, and
 the indices of AVX-512's gather and scatter instructions. Since then the samplers of the
-matrix and of the private key and the loop of the transform have changed (26 December 2026).
-Valgrind and the tests above were run again, that comparison was not.
+matrix and of the private key, the loop of the transform and the way in which the hash of
+the message is handed on have changed (26 December 2026). Valgrind and the tests above were
+run again, that comparison was not.
 
 Not checked: the timing itself, but for measurements on busy machines that say little; the
 compiled code for processors other than x86-64 and AArch64; valgrind on AArch64; faults
@@ -103,6 +104,10 @@ own. In a round the libraries take turns on one core, and each round has fresh p
 the functions of each program in another order in memory. All get the same inputs, without
 random numbers, and every output is compared with the right one.
 
+The crate has changed once since that commit, in how the hash of the message is handed on.
+That took no time that could be measured: in 19 rounds on the same Zen 5 the version before
+it needed 0.999 to 1.008 times the cycles (the medians of the ten rows here and below).
+
 The programs are built with the pinned compiler and thin LTO for any x86-64 processor (the
 Blood package for x86-64-v3, by Blood 0.0.22), and the libraries choose their kernels when
 they run. The measuring program is not in this repository, since it needs the other
@@ -116,21 +121,40 @@ libraries.
 | verify, key in bytes | 94,482 (93,938 to 97,318) | 232,382 (231,319 to 248,241) | 530,371 (528,782 to 534,751) | 242,741 (241,858 to 243,673) |
 | verify, key kept ready | 32,027 (31,638 to 36,875) | 232,369 (231,415 to 248,681) | 456,934 (455,526 to 458,627) | 242,725 (241,936 to 244,208) |
 
-On a Zen 3 (EPYC 7713), also with AVX2, 20 rounds. That machine was shared and busy, so its
-cycles are only an indication: the least and the most of a number are up to 1.7 times apart.
-Medians, cycles / instructions:
+On a Zen 3 (EPYC 7713), also with AVX2, 24 rounds, at commit `5b1abee`. That machine was
+shared and busy, so its cycles are only an indication: the least and the most of a number
+are up to 1.8 times apart. The instructions hardly vary. Medians, cycles / instructions:
 
 | | ml-dsa-simd | libcrux-ml-dsa | fips204 | ml-dsa-blood |
 |---|---|---|---|---|
-| make a key, and both as bytes | 323,471 / 772,949 | 324,632 / 631,738 | 1,643,154 / 3,898,742 | 504,458 / 1,352,121 |
-| sign, key in bytes | 902,202 / 2,007,537 | 875,515 / 1,808,919 | 4,434,482 / 9,480,807 | 2,043,994 / 5,803,576 |
-| sign, key kept ready | 583,853 / 1,310,146 | 874,464 / 1,808,492 | 4,256,788 / 8,951,335 | 2,101,203 / 5,804,419 |
-| verify, key in bytes | 248,977 / 561,350 | 352,262 / 657,925 | 1,035,075 / 2,497,902 | 449,448 / 1,261,115 |
-| verify, key kept ready | 62,948 / 142,295 | 357,873 / 657,693 | 902,666 / 2,171,485 | 448,813 / 1,261,074 |
+| make a key, and both as bytes | 219,987 / 772,948 | 261,415 / 631,738 | 1,127,021 / 3,898,742 | 355,946 / 1,352,121 |
+| sign, key in bytes | 605,496 / 2,007,573 | 639,061 / 1,808,919 | 3,110,286 / 9,480,807 | 1,415,772 / 5,803,575 |
+| sign, key kept ready | 382,266 / 1,310,120 | 614,768 / 1,808,491 | 2,941,536 / 8,951,334 | 1,398,943 / 5,804,419 |
+| verify, key in bytes | 159,482 / 561,323 | 265,793 / 657,925 | 681,511 / 2,497,902 | 295,135 / 1,261,115 |
+| verify, key kept ready | 40,794 / 142,269 | 266,001 / 657,693 | 585,252 / 2,171,485 | 296,060 / 1,261,074 |
 
-There **libcrux-ml-dsa takes 2 to 3% fewer cycles than this crate to sign with a key in
-bytes**, which is less than the numbers vary, and as many to make a key. It takes fewer
-instructions for both.
+With `target-cpu=native` there:
+
+| | ml-dsa-simd | libcrux-ml-dsa | fips204 | ml-dsa-blood |
+|---|---|---|---|---|
+| make a key, and both as bytes | 227,401 / 765,363 | 180,295 / 529,299 | 778,880 / 2,488,745 | 348,054 / 1,348,204 |
+| sign, key in bytes | 612,013 / 1,976,214 | 486,064 / 1,586,841 | 2,221,115 / 6,109,506 | 1,365,417 / 5,730,695 |
+| sign, key kept ready | 387,768 / 1,285,306 | 478,757 / 1,586,414 | 2,120,223 / 5,816,866 | 1,350,174 / 5,731,519 |
+| verify, key in bytes | 157,256 / 548,937 | 172,310 / 536,463 | 500,015 / 1,755,081 | 289,465 / 1,257,094 |
+| verify, key kept ready | 40,067 / 135,347 | 172,434 / 536,232 | 438,803 / 1,562,671 | 286,973 / 1,257,051 |
+
+**With `target-cpu=native` on Zen 3, libcrux-ml-dsa is faster than this crate at two
+things**: it takes 20% fewer cycles to make a key, and 20% fewer to sign with a key in
+bytes. It was ahead in all 24 rounds of both. In two other runs on that machine it was 22 to
+28% and 20 to 22%. The flag saves this crate next to nothing there, and libcrux-ml-dsa a
+quarter to a third of its cycles.
+
+Without the flag libcrux-ml-dsa also takes fewer instructions for these two. In cycles this
+crate was ahead by 3% at signing with a key in bytes in this run, which is less than the
+numbers vary, and behind by 2 to 3% in an earlier one, when the machine was busier.
+
+Reading the bytes of a private key takes this crate as long as making a key, since it makes
+the public key again to check them (see below). Who keeps the key saves that.
 
 What is not the same work:
 
