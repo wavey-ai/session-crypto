@@ -79,6 +79,27 @@ fn what_a_function_further_down_has_wiped_counts() {
     assert!(one.is_some_and(|n| n > 2500), "{one:?}");
 }
 
+/// Zeroes that a call has further down, of an array say, are not what it wiped: what lies
+/// between the two was not.
+#[test]
+fn zeroes_further_down_hide_nothing() {
+    #[inline(never)]
+    fn fill<const N: usize>(with: u8) {
+        black_box([with; N]);
+    }
+    #[inline(never)]
+    fn work() {
+        let room = black_box([7u8; 3000]);
+        fill::<4000>(0);
+        black_box(&room);
+    }
+    let too_little = residue::deeper_than_wiped(900, || {
+        work();
+        fill::<1000>(0);
+    });
+    assert!(too_little.is_some_and(|n| n > 1500), "{too_little:?}");
+}
+
 /// Whether a function has wiped its own part of the stack, above what another has wiped.
 #[test]
 fn says_how_much_is_wiped_in_all() {
