@@ -404,6 +404,13 @@ impl Kernel {
     /// the function that has called that: `secret_bytes::wipe_stack` for few bytes, with the
     /// largest vectors there are and without a call of `memset`. That would take longer than
     /// this and the output.
+    ///
+    /// Where this is the last thing in a function, the compiler gives up the frame of that and
+    /// jumps to the wipe, so that the zeroes begin where the frame began. That is wanted: the
+    /// frame of `derive_two` has the key in it in some builds. But the frame has to be a
+    /// small one. So every function that is called from outside and ends with this is
+    /// `#[inline(never)]`. Until 26 December 2026 they were not, and as a part of a caller with
+    /// a table of 1 kB, say, they left words on the stack that depend on the key or the input.
     #[inline(always)]
     pub(crate) fn wipe_stack(self) {
         match self.0 {
@@ -523,6 +530,7 @@ impl Kernel {
 
 /// [`crate::keyed_hash`] with a kernel that is not the one that would be used, and output of
 /// any length: for the tests.
+#[inline(never)]
 pub fn keyed_hash(kernel: Kernel, key: &[u8; 32], input: &[u8], out: &mut [u8]) {
     crate::one_shot(kernel, key, Mode::KEYED_HASH, input, out);
 }
@@ -537,6 +545,7 @@ pub fn keyed_hash_by(kernel: Kernel, key: &[u8; 32], input: &[u8], piece: usize,
 }
 
 /// The same for [`crate::DeriveKey::derive_two`], with the key that is made of the context.
+#[inline(never)]
 pub fn derive_two(kernel: Kernel, key: &[u8; 32], material: [&[u8; 64]; 2], keys: [&mut Cv; 2]) {
     crate::two(kernel, key, material, keys);
 }
