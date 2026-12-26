@@ -70,8 +70,8 @@ fn check_but_for<S: Copy>(
     fine: impl Fn(&Left) -> bool,
     mut call: impl FnMut(&S),
 ) {
-    // The first time in a thread the C library sets up a heap for it, which leaves other
-    // addresses on the stack than later: two words, in a build for x86-64-v3 without LTO.
+    // The first call finds out what the processor has, and that leaves other addresses on
+    // the stack than later calls: two words, in a build for x86-64-v3 without LTO.
     call(&secrets[0]);
     let stack = left_behind(secrets, &mut call);
     let registers = left_in_registers(secrets, &mut call);
