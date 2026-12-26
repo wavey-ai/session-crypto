@@ -18,7 +18,8 @@ Of the signatures, there are some of every group for this size. All of them, 120
 240, are 9 MB: made without `--at-most` and put here as
 `acvp-ML-DSA-sigGen-FIPS204-all.json` and `acvp-ML-DSA-sigGen-FIPS204-tr1-all.json`,
 which git ignores, they are tested too. They passed on 25 December 2026, and again on
-26 December after the samplers had changed.
+26 December at commit `5b1abee`, after the samplers and the way in which the hash of the
+message is handed on had changed.
 
 NIST's licence: "NIST-developed software is provided by NIST as a public service.
 You may use, copy, and distribute copies of the software in any medium, provided
