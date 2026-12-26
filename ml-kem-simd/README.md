@@ -12,8 +12,8 @@ ek.encapsulate(&mut ciphertext, &mut theirs)?;
 key.decapsulate(&ciphertext, &mut ours);                    // ours == theirs
 ```
 
-Only this parameter set, since it is the only one that wavey-rt uses. ML-KEM-512 and
-ML-KEM-1024 would need another number of rows, noise with `η = 3` for the first, and
+Only this parameter set, since it is the only one that wavey-rt uses. Not here: ML-KEM-512
+and ML-KEM-1024. They would need another number of rows, noise with `η = 3` for the first, and
 ciphertexts with 11 and 5 bits for the second.
 
 ## Keys are kept ready for use
@@ -92,11 +92,17 @@ wants them kept from applications.
   - With NEON every operation was compared in the same way on the M4, for four to six
     secrets, in one build: no difference. That program is not here either.
 * **Divisions**: none, `tools/no_division.sh ml-kem-simd` (KyberSlash).
-* **The stack**: `tests/residue.rs`, and `src/tests/residue.rs` with every kernel. 16 kB are
-  wiped. In the builds that were just named, and in two for `target-cpu=native`, something
-  secret went 3.8 to 6.4 kB deep; with an earlier keccak-simd (`7fde3b1`) it was 8.2 kB
-  once, in a build for size by Rust 1.92. The test fails if there is not half as much
-  again to spare. `tools/check.sh` also runs it for `s` and `z`.
+* **The stack and the registers**: nothing that differs between two secrets is left there
+  after a call: `tests/residue.rs` for the public functions, `src/tests/residue.rs` with
+  every kernel. Both passed on 26 December 2026 on x86-64 with AVX-512, AVX2 and the portable
+  kernels, and on AArch64 under qemu. Without the wipe of the registers the second one finds
+  16 to 376 words (the sum over four calls) and fails. Wiping them takes about 60 to 80
+  instructions a call, and about 6 cycles by itself on a Zen 5 (EPYC 9845).
+* **How much stack**: 16 kB are wiped. In the builds that were named for `tests/trace.rs`,
+  and in two for `target-cpu=native`, something secret went 3.8 to 6.4 kB deep; with an
+  earlier keccak-simd (`7fde3b1`) it was 8.2 kB once, in a build for size by Rust 1.92. The
+  test fails if there is not half as much again to spare. `tools/check.sh` also runs it for
+  `s` and `z`.
 * **Freed memory**: `tests/freed.rs`. A key that was read, moved, used, made or refused
   leaves nothing that depends on the secret.
 
@@ -127,58 +133,79 @@ What is not checked, or not so:
   and we have not looked. Setting it takes an instruction, which the rules of this
   workspace allow only as an intrinsic, and `core::arch` has none for it. This holds for
   every crate here, not only this one.
-* What stays in registers, and anything on hardware, such as power or faults.
+* The registers are wiped at the end of a call, on x86-64 and AArch64 only. While a call
+  works, a signal has the kernel write them to memory.
+* Anything on hardware, such as power or faults.
 * The matrix is public, and time depends on it.
 
 ## Speed
 
-Measured on 25 December 2026, 64 random keys in turn, against libcrux-ml-kem 0.0.13 with the
-same inputs. Instructions in user mode are exact; cycles are the least of five runs on
-**shared, busy machines**, and only an indication: the same program varied by up to half.
-"Scalar" is with the keccak-simd of the first commit, "vector" with the kernels that it
-has had since (its commit `4ea75d3`).
+Measured on 26 December 2026 at commit `c38ffee`, against libcrux-ml-kem 0.0.13, fips203
+0.4.3 and [ml-kem-blood](https://github.com/wavey-ai/ml-kem-blood) 0.2.0. Cycles in user
+mode for one operation, with the least and the most in brackets: medians of 21 rounds on a
+Zen 5 (EPYC 9845) that was hired for this alone; the programs for the three post-quantum
+crates ran side by side there, each on a core of its own. In a round the libraries take
+turns on one core, and each round has fresh processes and the functions of each program in
+another order in memory. All get the same inputs, without random numbers, and every output
+is compared with the right one.
 
-wavey-rt uses the interface of libcrux in which a key is bytes, and which makes the matrix
-again for each decapsulation ("libcrux"). It has another that keeps the key unpacked, as this
-crate always does ("libcrux, unpacked"), and that is the one to compare a decapsulation with
-if the work is to be the same.
+The programs are built with the pinned compiler and thin LTO for any x86-64 processor (the
+Blood package for x86-64-v3, by Blood 0.0.22), and the libraries choose their kernels when
+they run. The measuring program is not in this repository, since it needs the other
+libraries.
 
-| Instructions | libcrux | libcrux, unpacked | scalar Keccak | vector Keccak |
-|---|---|---|---|---|
-| Zen 3 (AVX2): generate | 216,792 | 204,854 | 314,505 | **110,851** |
-| encapsulate | 210,462 | | 315,379 | **97,068** |
-| encapsulate, expanded key | | 61,116 | 68,748 | **27,909** |
-| decapsulate | 221,884 | 131,999 | 152,481 | **66,350** |
-| check a public key | 15,499 | | 992 | 992 |
-| Zen 5 (AVX-512): generate | 210,063 | 197,194 | 365,252 | **56,661** |
-| encapsulate | 203,624 | | 301,226 | **49,311** |
-| encapsulate, expanded key | | 59,313 | 62,737 | **12,019** |
-| decapsulate | 214,838 | 129,882 | 157,130 | **39,850** |
-| check a public key | 14,866 | | 441 | 441 |
-| Apple M4 (NEON, SHA-3): generate | not measured | | | 110,589 |
-| encapsulate | not measured | | | 100,458 |
-| encapsulate, expanded key | | not measured | | 35,138 |
-| decapsulate | not measured | | | 57,397 |
+| | ml-kem-simd | libcrux, unpacked | libcrux | fips203 | ml-kem-blood |
+|---|---|---|---|---|---|
+| make a key, and both as bytes | 16,910 (16,811 to 17,144) |  | 81,909 (81,683 to 82,759) | 169,873 (168,837 to 171,992) | 74,501 (74,184 to 75,848) |
+| make a key, kept ready | 16,393 (16,257 to 16,683) | 75,308 (74,959 to 76,287) |  |  |  |
+| check a public key | 99 (96 to 110) |  | 3,596 (3,560 to 3,707) | 3,993 (3,924 to 4,129) | 354 (354 to 361) |
+| encapsulate to a key in bytes | 14,437 (14,315 to 14,706) |  | 75,214 (74,575 to 75,889) | 180,488 (174,315 to 188,137) | 67,944 (67,101 to 72,856) |
+| encapsulate, key kept ready | 4,067 (4,044 to 4,118) | 19,421 (19,308 to 19,568) | 71,326 (70,713 to 72,078) | 168,631 (166,851 to 171,358) | 65,163 (64,985 to 69,936) |
+| decapsulate, key in bytes | 22,123 (22,029 to 22,598) |  | 85,471 (85,169 to 87,139) | 236,948 (232,250 to 239,226) | 81,978 (81,520 to 87,662) |
+| decapsulate, key kept ready | 11,040 (10,944 to 11,198) | 33,177 (33,038 to 33,914) | 74,190 (73,852 to 75,931) | 215,807 (212,205 to 218,040) | 72,953 (72,754 to 78,852) |
 
-| Cycles, about | libcrux | libcrux, unpacked | scalar Keccak | vector Keccak |
-|---|---|---|---|---|
-| Zen 3: generate | 94,000 | 86,000 | 67,000 | **34,000** |
-| encapsulate | 82,000 | | 67,000 | **29,000** |
-| encapsulate, expanded key | | 24,000 | 16,000 | **9,000** |
-| decapsulate | 85,000 | 41,000 | 34,000 | **21,000** |
-| Zen 5: generate | 86,000 | 75,000 | 95,000 | **20,000** |
-| encapsulate | 70,000 | | 62,000 | **17,000** |
-| encapsulate, expanded key | | 19,000 | 14,000 | **5,000** |
-| decapsulate | 79,000 | 32,000 | 31,000 | **14,000** |
+fips203 0.5.0, the newest, takes 96 to 104% of the cycles of 0.4.3. With `target-cpu=native`
+this crate takes as many cycles as here, but libcrux only 44 to 70% of them, packed or not:
 
-So with the vector Keccak a decapsulation takes a quarter of the cycles of the libcrux that
-wavey-rt has on Zen 3 and a sixth on Zen 5, and half and less than half of those of the
-unpacked one. With the scalar Keccak, everything takes more instructions than the unpacked
-libcrux, and `generate` and `encapsulate` more than the other too: libcrux has a Keccak for
-four states, and here seven permutations at a time are then seven one after the other. They
-took fewer cycles all the same, but for `generate` on Zen 5.
+| | ml-kem-simd | libcrux, unpacked | libcrux | fips203 | ml-kem-blood |
+|---|---|---|---|---|---|
+| make a key, and both as bytes | 16,789 (16,681 to 17,016) |  | 36,291 (35,983 to 37,883) | 197,703 (196,189 to 199,813) | 68,767 (68,147 to 69,398) |
+| make a key, kept ready | 16,381 (16,279 to 16,725) | 35,539 (35,430 to 36,850) |  |  |  |
+| check a public key | 92 (90 to 106) |  | 2,500 (2,479 to 2,530) | 3,427 (3,419 to 3,446) | 191 (191 to 191) |
+| encapsulate to a key in bytes | 14,432 (14,342 to 14,756) |  | 40,239 (40,102 to 41,101) | 193,752 (184,512 to 199,102) | 59,866 (58,709 to 61,204) |
+| encapsulate, key kept ready | 4,065 (4,043 to 4,109) | 11,364 (11,330 to 12,244) | 37,452 (37,352 to 38,619) | 177,414 (176,403 to 180,541) | 56,526 (56,309 to 57,203) |
+| decapsulate, key in bytes | 22,223 (22,116 to 22,469) |  | 49,607 (49,412 to 50,703) | 246,658 (244,448 to 250,069) | 70,824 (70,415 to 72,270) |
+| decapsulate, key kept ready | 11,052 (10,995 to 11,438) | 22,849 (22,700 to 24,134) | 39,919 (39,625 to 40,761) | 226,007 (224,654 to 228,402) | 60,883 (60,606 to 62,329) |
 
-On the M4 the cycles were about 28,000 for a key or an encapsulation and 15,000 for a
-decapsulation, on a Mac that was busy with other things; libcrux was not run there. Reading a
-key of 2400 bytes takes 73,720 instructions on Zen 3, 39,847 on Zen 5 and 70,963 on the M4,
-since that makes the matrix.
+On a Zen 3 (EPYC 7713), where the kernels are those for AVX2, 20 rounds. That machine was
+shared and busy, so its cycles are only an indication: the least and the most of a number
+are up to 2.0 times apart. Medians, cycles / instructions:
+
+| | ml-kem-simd | libcrux, unpacked | libcrux | fips203 | ml-kem-blood |
+|---|---|---|---|---|---|
+| make a key, and both as bytes | 48,090 / 109,878 |  | 122,189 / 217,154 | 315,571 / 793,946 | 123,155 / 279,286 |
+| make a key, kept ready | 45,629 / 107,628 | 113,324 / 204,708 |  |  |  |
+| check a public key | 325 / 867 |  | 6,992 / 15,543 | 8,091 / 25,786 | 524 / 1,631 |
+| encapsulate to a key in bytes | 41,559 / 96,008 |  | 120,509 / 226,389 | 363,470 / 903,113 | 141,348 / 303,174 |
+| encapsulate, key kept ready | 12,635 / 27,948 | 33,524 / 61,278 | 111,584 / 210,200 | 333,395 / 876,376 | 122,971 / 302,513 |
+| decapsulate, key in bytes | 58,354 / 134,576 |  | 140,716 / 282,088 | 477,312 / 1,183,574 | 167,931 / 368,271 |
+| decapsulate, key kept ready | 27,466 / 64,523 | 61,601 / 132,126 | 119,586 / 221,595 | 419,110 / 1,098,040 | 137,547 / 326,898 |
+
+What is not the same work:
+
+* "Kept ready" is the best form that a library has for a key that is used again. This crate
+  and "libcrux, unpacked" keep the key decoded and its matrix. The other three keep bytes,
+  or make the matrix again for each operation. So compare "key kept ready" with
+  "libcrux, unpacked".
+* This crate wipes its working memory, the stack below it and the registers. The others wipe
+  their working memory or parts of it; we have seen nothing in them that wipes registers.
+* Keys in bytes are checked by all as FIPS 203 asks. libcrux does that in a call of its own,
+  so that it decodes the key twice. ml-kem-blood also refuses numbers in a private key that
+  are not less than 3329.
+* The random bytes of the operating system are not in these numbers.
+
+On an Apple M4 (NEON, SHA-3), measured on 25 December 2026 on a Mac that was busy with other
+things, before the registers were wiped, a key took 110,589 instructions, an encapsulation
+100,458, one with an expanded key 35,138, and a decapsulation 57,397. The cycles were about
+28,000 for a key or an encapsulation and 15,000 for a decapsulation. Nothing else was run
+there to compare with.
