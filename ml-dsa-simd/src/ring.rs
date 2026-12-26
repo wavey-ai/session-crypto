@@ -298,6 +298,13 @@ fn transpose(a: &mut [Row; ROW]) {
     }
 }
 
+/// Keeps the compiler from taking several rows at once in place of the numbers of a row: with
+/// AVX-512 it did so, with gathers and scatters, and a transform took five times as long.
+#[inline(always)]
+fn one_row_after_the_other() {
+    black_box(());
+}
+
 /// One layer of Algorithm 41, on groups of twice `LEN` rows.
 #[inline(always)]
 fn layer<const LEN: usize>(a: &mut [Row; ROW], f: &Factors) {
@@ -306,6 +313,7 @@ fn layer<const LEN: usize>(a: &mut [Row; ROW], f: &Factors) {
         let (z, z_low) = (&f.value[m + g], &f.low[m + g]);
         let (x, y) = a[2 * LEN * g..][..2 * LEN].split_at_mut(LEN);
         for (x, y) in x.iter_mut().zip(y) {
+            one_row_after_the_other();
             for i in 0..ROW {
                 let t = multiply(y[i], z[i], z_low[i]);
                 y[i] = x[i] - t;
@@ -323,6 +331,7 @@ fn layer_back<const LEN: usize>(a: &mut [Row; ROW], f: &Factors) {
         let (z, z_low) = (&f.value[m + g], &f.low[m + g]);
         let (x, y) = a[2 * LEN * g..][..2 * LEN].split_at_mut(LEN);
         for (x, y) in x.iter_mut().zip(y) {
+            one_row_after_the_other();
             for i in 0..ROW {
                 let t = x[i] - y[i];
                 x[i] += y[i];
