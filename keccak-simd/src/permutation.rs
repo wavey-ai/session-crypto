@@ -46,6 +46,16 @@ const STACK: usize = 4096;
 const STACK_OF_ONE: usize = 2048;
 const STACK_OF_COPYING: usize = 1024;
 const STACK_OF_COPYING_ONE: usize = 256;
+/// After copying for more than [`MANY`] states in a build for processors with AVX2. For 24 of
+/// them the code that Rust 1.92 makes for `x86-64-v3` and `x86-64-v4` needed up to 336 bytes
+/// more than [`STACK_OF_COPYING`] (26 December 2026). What for was not looked at. In builds
+/// without AVX2 the tests found nothing of the kind, and they keep the shorter wipe.
+const STACK_OF_COPYING_MANY: usize = if cfg!(target_feature = "avx2") {
+    2048
+} else {
+    STACK_OF_COPYING
+};
+const MANY: usize = 16;
 
 /// Runs `f`, an operation with permutations of `N` states, all of it below the
 /// caller's frame, and wipes what it needed of the stack: once, not after each
@@ -65,6 +75,8 @@ pub(crate) fn permuting<const N: usize, R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn copying<const N: usize, R>(f: impl FnOnce() -> R) -> R {
     if N == 1 {
         with_clean_stack::<STACK_OF_COPYING_ONE, _>(f)
+    } else if N > MANY {
+        with_clean_stack::<STACK_OF_COPYING_MANY, _>(f)
     } else {
         with_clean_stack::<STACK_OF_COPYING, _>(f)
     }
